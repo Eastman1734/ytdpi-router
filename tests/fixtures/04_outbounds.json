@@ -1,0 +1,7 @@
+{
+  "outbounds": [
+    {"tag": "vless-reality-xhttp", "protocol": "socks", "settings": {"servers": [{"address": "192.0.2.1", "port": 1080}]}},
+    {"tag": "direct", "protocol": "freedom"},
+    {"tag": "block", "protocol": "blackhole"}
+  ]
+}

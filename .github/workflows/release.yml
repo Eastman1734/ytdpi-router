@@ -1,0 +1,46 @@
+name: release
+# Релиз по тегу: git tag v0.6.0 && git push origin v0.6.0
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Версия тега совпадает с версией крейта
+        run: |
+          tag="${GITHUB_REF_NAME#v}"
+          crate=$(sed -n 's/^version = "\(.*\)"/\1/p' src/Cargo.toml | head -n 1)
+          echo "тег: $tag, крейт: $crate"
+          [ "$tag" = "$crate" ] || { echo "::error::версия в src/Cargo.toml ($crate) не совпадает с тегом ($tag)"; exit 1; }
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-musl
+
+      - name: Тесты
+        working-directory: src
+        run: cargo test --locked --lib --bin ytdpi
+
+      - name: Сборка aarch64 (статический бинарник, через cross)
+        working-directory: src
+        run: |
+          cargo install cross --locked
+          cross build --release --locked --target aarch64-unknown-linux-musl --bin ytdpi
+
+      - name: Упаковка
+        run: sh scripts/make-release.sh "${GITHUB_REF_NAME}" aarch64 src/target/aarch64-unknown-linux-musl/release/ytdpi dist
+
+      - name: Публикация релиза
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/ytdpi-router-aarch64.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true

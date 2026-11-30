@@ -1,0 +1,8 @@
+# Facebook (TCP/TLS). Instagram, Threads и WhatsApp сюда не входят: у них блокировка по IP, обходом не лечится,
+# им нужен туннель. messenger.com общий с подсетями Meta: добавь в custom.txt, если нужно.
+facebook.com
+fbcdn.net
+facebook.net
+fb.com
+fbsbx.com
+fb.me

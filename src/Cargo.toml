@@ -1,0 +1,25 @@
+[package]
+name = "ytdpi"
+version = "0.6.0"
+edition = "2021"
+
+[lib]
+name = "ytdpi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ytdpi"
+path = "src/bin/ytdpi.rs"
+
+[[bin]]
+name = "ytplay"
+path = "src/bin/ytplay.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "process"] }
+socket2 = { version = "0.5", features = ["all"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+strip = true

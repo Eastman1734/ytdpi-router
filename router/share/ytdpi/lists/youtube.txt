@@ -1,0 +1,11 @@
+# YouTube. Формат: по домену в строке; "домен" = он и все поддомены (в Xray domain:), "full:хост" = ровно этот хост.
+youtube.com
+youtu.be
+youtube-nocookie.com
+googlevideo.com
+ytimg.com
+ggpht.com
+yt3.googleusercontent.com
+youtubekids.com
+full:youtubei.googleapis.com
+full:youtube.googleapis.com

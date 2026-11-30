@@ -1,0 +1,1614 @@
+//! ytdpi — движок обхода DPI для TLS: локальный HTTP(CONNECT)-прокси.
+//!
+//! Для доменов из списка (по умолчанию YouTube) он берёт первый пакет TLS
+//! (ClientHello), переупаковывает его по одной из «стратегий» (дробление на
+//! TLS-записи, TCP-разрез, смена регистра SNI и их сочетания) и проверяет,
+//! ответил ли сервер настоящим ServerHello. Если нет — пробует следующую
+//! стратегию. Сработавшая запоминается (в памяти и, если задан файл, на диске)
+//! и в следующий раз пробуется первой. Остальные домены идут напрямую.
+//!
+//! Режим `--mobile` рассчитан на мобильные сети: IPv4 вперёд и параллельное
+//! подключение, свой DNS-клиент, стратегии запускаются внахлёст (не ждут
+//! таймаута предыдущей), увеличены тайм-ауты, включён TCP keepalive.
+//!
+//! Режим роутера (`--sni`) быстрее сдаётся: если для узла не нашлось рабочей
+//! стратегии, его IP на время (`--dead-ttl-s`) запоминается как «глухой», а
+//! соединение уходит через запасной SOCKS5-прокси (`--fallback`, обычно локальный
+//! вход Xray, ведущий в туннель). Повторные соединения к глухому узлу сразу идут
+//! в запасной путь, без перебора стратегий.
+//!
+//! Стратегии `case*` (смена регистра SNI) в автоподборе не участвуют: сервер на них отвечает, но
+//! настоящий TLS-клиент уже не сводит хеш рукопожатия (ошибка bad record mac). Включаются только
+//! явно: `--strategy case` или `--allow-case`.
+//!
+//! Не делает: fake-пакеты с малым TTL, disorder, QUIC — для них нужен сырой
+//! доступ к пакетам (WinDivert).
+
+pub mod diag;
+pub mod net;
+
+use net::{connect_any, set_sock_mark, Resolver};
+use std::{
+    collections::HashMap,
+    io,
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinSet,
+    time::{sleep, sleep_until, timeout, Instant as TInstant},
+};
+
+pub const DEFAULT_HOSTS: &[&str] = &[
+    "youtube.com",
+    "youtu.be",
+    "youtube-nocookie.com",
+    "youtubei.googleapis.com",
+    "googlevideo.com",
+    "ytimg.com",
+    "ggpht.com",
+    "yt3.googleusercontent.com",
+];
+
+pub(crate) const E_TIMEOUT: &str = "таймаут";
+pub(crate) const E_RESET: &str = "соединение сброшено";
+pub(crate) const E_CLOSED: &str = "соединение закрыто сервером";
+pub(crate) const E_WRITE: &str = "ошибка записи";
+
+const CONNECT_STAGGER: Duration = Duration::from_millis(250);
+
+// ---------- стратегии ----------
+
+/// Позиция в payload TLS-записи (то есть в ClientHello без 5-байтного заголовка записи).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Pos {
+    /// абсолютный индекс
+    Abs(usize),
+    /// начало имени сервера (SNI) плюс смещение
+    Sni(isize),
+    /// середина имени сервера
+    SniMid,
+    /// конец имени сервера плюс смещение
+    SniEnd(isize),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Strategy {
+    pub name: &'static str,
+    /// где разрезать ClientHello на отдельные TLS-записи
+    pub cuts: &'static [Pos],
+    /// где разрезать итоговый поток на отдельные TCP-сегменты
+    pub splits: &'static [Pos],
+    /// чередовать регистр букв в SNI (серверы сравнивают имя без учёта регистра)
+    pub case: bool,
+}
+
+const fn s(name: &'static str, cuts: &'static [Pos], splits: &'static [Pos]) -> Strategy {
+    Strategy { name, cuts, splits, case: false }
+}
+const fn sc(name: &'static str, cuts: &'static [Pos], splits: &'static [Pos]) -> Strategy {
+    Strategy { name, cuts, splits, case: true }
+}
+
+/// Порядок = порядок перебора: от самых дешёвых и проверенных к более экзотическим.
+/// Последняя, «none», отправляет пакет как есть (на случай, если DPI нет вовсе
+/// или он ломается именно от дробления).
+pub const STRATEGIES: &[Strategy] = &[
+    s("tlsrec-sni-mid", &[Pos::SniMid], &[]),
+    s("tlsrec-sni+1", &[Pos::Sni(1)], &[]),
+    s("tlsrec-1", &[Pos::Abs(1)], &[]),
+    s("tlsrec-3cuts", &[Pos::Abs(1), Pos::Sni(1), Pos::SniMid], &[]),
+    s("tlsrec-sni-mid+split", &[Pos::SniMid], &[Pos::Sni(1)]),
+    s("tlsrec-1+split", &[Pos::Abs(1)], &[Pos::Sni(1)]),
+    s("split-sni+1", &[], &[Pos::Sni(1)]),
+    s("split-1", &[], &[Pos::Abs(1)]),
+    s("split-3way", &[], &[Pos::Abs(1), Pos::Sni(1), Pos::SniMid]),
+    // для DPI, который собирает поток и записи: много мелких кусков и/или другой регистр
+    s("split-sni-mid", &[], &[Pos::SniMid]),
+    s("tlsrec-sni-mid+split-mid", &[Pos::SniMid], &[Pos::SniMid]),
+    s(
+        "tlsrec-tiny",
+        &[Pos::Abs(1), Pos::Sni(1), Pos::Sni(2), Pos::Sni(3), Pos::SniMid, Pos::SniEnd(-1)],
+        &[],
+    ),
+    s("split-tiny", &[], &[Pos::Abs(1), Pos::Sni(1), Pos::Sni(2), Pos::SniMid, Pos::SniEnd(-1)]),
+    sc("case+tlsrec-sni-mid", &[Pos::SniMid], &[]),
+    sc("case+split-sni+1", &[], &[Pos::Sni(1)]),
+    sc("case", &[], &[]),
+    s("none", &[], &[]),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SniInfo {
+    /// индекс начала имени хоста внутри payload записи
+    start: usize,
+    len: usize,
+}
+
+fn be16(p: &[u8], i: usize) -> Option<usize> {
+    Some(u16::from_be_bytes([*p.get(i)?, *p.get(i + 1)?]) as usize)
+}
+
+/// Ищет SNI в TLS-записи с ClientHello (rec включает 5-байтный заголовок записи).
+fn parse_sni(rec: &[u8]) -> Option<SniInfo> {
+    if rec.len() < 5 || rec[0] != 0x16 {
+        return None;
+    }
+    let p = &rec[5..];
+    if p.len() < 4 || p[0] != 0x01 {
+        return None;
+    }
+    let mut i = 4 + 2 + 32; // заголовок handshake, версия, random
+    let sid = *p.get(i)? as usize;
+    i += 1 + sid;
+    i += 2 + be16(p, i)?; // cipher suites
+    i += 1 + *p.get(i)? as usize; // compression methods
+    let ext_len = be16(p, i)?;
+    i += 2;
+    let end = (i + ext_len).min(p.len());
+    while i + 4 <= end {
+        let t = be16(p, i)?;
+        let l = be16(p, i + 2)?;
+        i += 4;
+        if t == 0 {
+            // server_name_list: len(2) | type(1) | name_len(2) | name
+            let nl = be16(p, i + 3)?;
+            let start = i + 5;
+            return (start + nl <= p.len()).then_some(SniInfo { start, len: nl });
+        }
+        i += l;
+    }
+    None
+}
+
+fn resolve(p: Pos, sni: Option<SniInfo>, payload_len: usize) -> Option<usize> {
+    let v: isize = match p {
+        Pos::Abs(n) => n as isize,
+        Pos::Sni(d) => sni?.start as isize + d,
+        Pos::SniMid => {
+            let s = sni?;
+            (s.start + s.len / 2) as isize
+        }
+        Pos::SniEnd(d) => {
+            let s = sni?;
+            (s.start + s.len) as isize + d
+        }
+    };
+    (v > 0 && (v as usize) < payload_len).then_some(v as usize)
+}
+
+fn record(version: [u8; 2], payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(5 + payload.len());
+    v.push(0x16);
+    v.extend_from_slice(&version);
+    v.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    v.extend_from_slice(payload);
+    v
+}
+
+/// Где в итоговом потоке окажется байт payload[p], если запись разрезана по `cuts`.
+fn wire_pos(p: usize, cuts: &[usize]) -> usize {
+    p + 5 * (1 + cuts.iter().filter(|&&c| c <= p).count())
+}
+
+/// wWw.yOuTuBe.cOm: меняет только регистр, длина и позиции не меняются.
+fn mix_case(name: &mut [u8]) {
+    for (i, b) in name.iter_mut().enumerate() {
+        if b.is_ascii_alphabetic() {
+            *b = if i % 2 == 1 { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() };
+        }
+    }
+}
+
+/// Превращает ClientHello (целая TLS-запись) в список TCP-сегментов для отправки по очереди.
+pub fn build_segments(hello: &[u8], st: &Strategy) -> Vec<Vec<u8>> {
+    let sni = parse_sni(hello);
+    let mut cased;
+    let hello = if st.case {
+        cased = hello.to_vec();
+        if let Some(s) = sni {
+            mix_case(&mut cased[5 + s.start..5 + s.start + s.len]);
+        }
+        &cased[..]
+    } else {
+        hello
+    };
+    let payload = &hello[5..];
+
+    let mut cuts: Vec<usize> = st
+        .cuts
+        .iter()
+        .filter_map(|&p| resolve(p, sni, payload.len()))
+        .collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+
+    let wire = if cuts.is_empty() {
+        hello.to_vec()
+    } else {
+        let version = [hello[1], hello[2]];
+        let mut out = Vec::with_capacity(payload.len() + 5 * (cuts.len() + 1));
+        let mut prev = 0;
+        for &c in cuts.iter().chain(std::iter::once(&payload.len())) {
+            out.extend(record(version, &payload[prev..c]));
+            prev = c;
+        }
+        out
+    };
+
+    let mut splits: Vec<usize> = st
+        .splits
+        .iter()
+        .filter_map(|&p| resolve(p, sni, payload.len()))
+        .map(|p| wire_pos(p, &cuts))
+        .filter(|&w| w > 0 && w < wire.len())
+        .collect();
+    splits.sort_unstable();
+    splits.dedup();
+
+    let mut segs = Vec::with_capacity(splits.len() + 1);
+    let mut prev = 0;
+    for &s in &splits {
+        segs.push(wire[prev..s].to_vec());
+        prev = s;
+    }
+    segs.push(wire[prev..].to_vec());
+    segs
+}
+
+/// Правдоподобный ClientHello (TLS 1.3, x25519) для диагностики: настоящий сервер
+/// на него отвечает ServerHello, так что видно, пропускает ли сеть рукопожатие с таким SNI.
+pub fn synthetic_hello(host: &str) -> Vec<u8> {
+    fn rnd(n: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(n + 8);
+        while v.len() < n {
+            v.extend(net::rand64().to_be_bytes());
+        }
+        v.truncate(n);
+        v
+    }
+    fn ext(t: u16, body: &[u8]) -> Vec<u8> {
+        let mut e = t.to_be_bytes().to_vec();
+        e.extend((body.len() as u16).to_be_bytes());
+        e.extend(body);
+        e
+    }
+    let name = host.as_bytes();
+    let mut sn = vec![0u8];
+    sn.extend((name.len() as u16).to_be_bytes());
+    sn.extend(name);
+    let mut sni = (sn.len() as u16).to_be_bytes().to_vec();
+    sni.extend(sn);
+
+    let mut ks = vec![0, 36, 0, 0x1d, 0, 32];
+    ks.extend(rnd(32));
+
+    let mut exts = vec![];
+    exts.extend(ext(0, &sni));
+    exts.extend(ext(23, &[]));
+    exts.extend(ext(65281, &[0]));
+    exts.extend(ext(10, &[0, 6, 0, 0x1d, 0, 0x17, 0, 0x18]));
+    exts.extend(ext(11, &[1, 0]));
+    exts.extend(ext(35, &[]));
+    exts.extend(ext(16, &[0, 12, 2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1']));
+    exts.extend(ext(13, &[0, 16, 4, 3, 8, 4, 4, 1, 5, 3, 8, 5, 5, 1, 8, 6, 6, 1]));
+    exts.extend(ext(43, &[4, 3, 4, 3, 3]));
+    exts.extend(ext(45, &[1, 1]));
+    exts.extend(ext(51, &ks));
+
+    let mut body = vec![3, 3];
+    body.extend(rnd(32));
+    body.push(32);
+    body.extend(rnd(32));
+    body.extend([0, 18, 0x13, 1, 0x13, 2, 0x13, 3, 0xc0, 0x2b, 0xc0, 0x2f, 0xc0, 0x2c, 0xc0, 0x30, 0xcc, 0xa9, 0xcc, 0xa8]);
+    body.extend([1, 0]);
+    body.extend((exts.len() as u16).to_be_bytes());
+    body.extend(exts);
+
+    let mut hs = vec![1, 0];
+    hs.extend((body.len() as u16).to_be_bytes());
+    hs.extend(body);
+    record([3, 1], &hs)
+}
+
+// ---------- настройки ----------
+
+const P_PROBE: u32 = 1;
+const P_BUDGET: u32 = 2;
+const P_HEDGE: u32 = 4;
+const P_DNS: u32 = 8;
+const P_DEAD: u32 = 16;
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub listen: String,
+    pub hosts: Vec<String>,
+    pub all: bool,
+    pub ports: Vec<u16>,
+    /// пауза между TCP-сегментами (для стратегий с TCP-разрезом)
+    pub delay: Duration,
+    /// сколько ждём ответ сервера, прежде чем считать стратегию неудачной
+    pub probe: Duration,
+    /// общий бюджет времени на запуск стратегий для одного соединения
+    pub budget: Duration,
+    /// если не ноль — следующая стратегия стартует через столько, не дожидаясь таймаута предыдущей
+    pub hedge: Duration,
+    /// если задано — только эта стратегия, без перебора
+    pub strategy: Option<String>,
+    /// файл, где хранится сработавшая стратегия для каждого домена
+    pub state_file: Option<PathBuf>,
+    /// профиль для мобильных сетей (см. `finalize`)
+    pub mobile: bool,
+    /// свои DNS-серверы (ip или ip:порт); пусто — системный DNS
+    pub dns: Vec<String>,
+    pub ipv4_only: bool,
+    pub keepalive: bool,
+    /// режим роутера: если в CONNECT пришёл IP (Xray без подмены адреса на имя), домен берём
+    /// из SNI в ClientHello и обходим DPI, только если он из списка
+    pub sni_match: bool,
+    /// SO_MARK для исходящих соединений (0 — без метки)
+    pub mark: u32,
+    pub verbose: bool,
+    /// запасной SOCKS5-прокси (ip:порт), через который идёт трафик, если обход не сработал
+    pub fallback: Option<String>,
+    /// разрешить стратегии `case*` при автоподборе (по умолчанию нет: они меняют регистр SNI,
+    /// и настоящий TLS-клиент после этого не может завершить рукопожатие — bad record mac)
+    pub allow_case: bool,
+    /// сколько помнить, что у IP не работает ни одна стратегия
+    pub dead_ttl: Duration,
+    /// какие настройки заданы явно (профиль их не трогает)
+    set: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            listen: "127.0.0.1:18080".into(),
+            hosts: DEFAULT_HOSTS.iter().map(|s| s.to_string()).collect(),
+            all: false,
+            ports: vec![443],
+            delay: Duration::from_millis(10),
+            probe: Duration::from_millis(1500),
+            budget: Duration::from_secs(12),
+            hedge: Duration::ZERO,
+            strategy: None,
+            state_file: None,
+            mobile: false,
+            dns: vec![],
+            ipv4_only: false,
+            keepalive: false,
+            sni_match: false,
+            mark: 0,
+            verbose: false,
+            fallback: None,
+            allow_case: false,
+            dead_ttl: Duration::from_secs(600),
+            set: 0,
+        }
+    }
+}
+
+impl Config {
+    /// Применяет профиль `--mobile` (или профиль роутера для `--sni`) к тем настройкам,
+    /// которые не заданы явно.
+    pub fn finalize(&mut self) {
+        if !self.mobile {
+            if self.sni_match {
+                // роутер: плеер сдаётся через несколько секунд, поэтому не перебираем всё
+                // подряд, а запускаем стратегии внахлёст и быстро переходим к запасному пути
+                let fast = self.fallback.is_some();
+                if self.set & P_PROBE == 0 {
+                    self.probe = Duration::from_millis(1000);
+                }
+                if self.set & P_HEDGE == 0 {
+                    self.hedge = Duration::from_millis(if fast { 200 } else { 250 });
+                }
+                if self.set & P_BUDGET == 0 {
+                    self.budget = Duration::from_millis(if fast { 2000 } else { 4000 });
+                }
+            }
+            return;
+        }
+        if self.set & P_PROBE == 0 {
+            self.probe = Duration::from_millis(3000);
+        }
+        if self.set & P_BUDGET == 0 {
+            self.budget = Duration::from_secs(30);
+        }
+        if self.set & P_HEDGE == 0 {
+            self.hedge = Duration::from_millis(700);
+        }
+        if self.set & P_DNS == 0 {
+            self.dns = vec!["8.8.8.8".into(), "1.1.1.1".into()];
+        }
+        self.keepalive = true;
+    }
+}
+
+/// Разбирает один общий флаг движка. Ok(true) — флаг распознан, Ok(false) — чужой.
+pub fn apply_flag(
+    cfg: &mut Config,
+    flag: &str,
+    args: &mut impl Iterator<Item = String>,
+) -> Result<bool, String> {
+    let mut val = |name: &str| args.next().ok_or_else(|| format!("{name}: нужно значение"));
+    fn list(s: String) -> Vec<String> {
+        s.split(',')
+            .map(|x| x.trim().to_ascii_lowercase())
+            .filter(|x| !x.is_empty())
+            .collect()
+    }
+    fn ms(flag: &str, s: String) -> Result<Duration, String> {
+        s.parse().map(Duration::from_millis).map_err(|e| format!("{flag}: {e}"))
+    }
+    match flag {
+        "--listen" => cfg.listen = val(flag)?,
+        "--hosts" => cfg.hosts = list(val(flag)?),
+        "--add-hosts" => cfg.hosts.extend(list(val(flag)?)),
+        "--all" => cfg.all = true,
+        "--ports" => {
+            cfg.ports = val(flag)?
+                .split(',')
+                .filter_map(|x| x.trim().parse().ok())
+                .collect()
+        }
+        "--delay-ms" => cfg.delay = ms(flag, val(flag)?)?,
+        "--probe-ms" => {
+            cfg.probe = ms(flag, val(flag)?)?;
+            cfg.set |= P_PROBE;
+        }
+        "--budget-ms" => {
+            cfg.budget = ms(flag, val(flag)?)?;
+            cfg.set |= P_BUDGET;
+        }
+        "--hedge-ms" => {
+            cfg.hedge = ms(flag, val(flag)?)?;
+            cfg.set |= P_HEDGE;
+        }
+        "--dns" => {
+            cfg.dns = list(val(flag)?).into_iter().filter(|x| x != "system").collect();
+            cfg.set |= P_DNS;
+        }
+        "--mobile" => cfg.mobile = true,
+        "--ipv4-only" => cfg.ipv4_only = true,
+        "--keepalive" => cfg.keepalive = true,
+        "--sni" => cfg.sni_match = true,
+        "--mark" => cfg.mark = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?,
+        "--fallback" => cfg.fallback = Some(val(flag)?),
+        "--allow-case" => cfg.allow_case = true,
+        "--dead-ttl-s" => {
+            let n: u64 = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?;
+            cfg.dead_ttl = Duration::from_secs(n);
+            cfg.set |= P_DEAD;
+        }
+        "--strategy" => cfg.strategy = Some(val(flag)?),
+        "--state" => cfg.state_file = Some(PathBuf::from(val(flag)?)),
+        "-v" => cfg.verbose = true,
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+// ---------- общее состояние ----------
+
+#[derive(Default, Clone)]
+struct KeyState {
+    winner: Option<usize>,
+    fails: u32,
+}
+
+struct Shared {
+    cfg: Config,
+    fixed: Option<usize>,
+    state: Mutex<HashMap<String, KeyState>>,
+    /// IP, для которых недавно не сработала ни одна стратегия (до какого момента помним)
+    dead: Mutex<HashMap<IpAddr, Instant>>,
+    resolver: Resolver,
+}
+
+impl Shared {
+    fn new(cfg: Config) -> io::Result<Self> {
+        let mut cfg = cfg;
+        cfg.finalize();
+        set_sock_mark(cfg.mark);
+        let bad = |m: String| io::Error::new(io::ErrorKind::InvalidInput, m);
+        let fixed = match &cfg.strategy {
+            Some(n) => Some(
+                STRATEGIES
+                    .iter()
+                    .position(|s| s.name == n)
+                    .ok_or_else(|| bad(format!("неизвестная стратегия: {n}")))?,
+            ),
+            None => None,
+        };
+        let mut servers = vec![];
+        for d in &cfg.dns {
+            let sa = if let Ok(sa) = d.parse::<SocketAddr>() {
+                sa
+            } else if let Ok(ip) = d.parse::<IpAddr>() {
+                SocketAddr::new(ip, 53)
+            } else {
+                return Err(bad(format!("--dns: не адрес: {d}")));
+            };
+            servers.push(sa);
+        }
+        let mut map = HashMap::new();
+        if let Some(p) = &cfg.state_file {
+            if let Ok(txt) = std::fs::read_to_string(p) {
+                for line in txt.lines() {
+                    if let Some((k, v)) = line.split_once('=') {
+                        if let Some(i) = STRATEGIES.iter().position(|s| s.name == v.trim()) {
+                            if STRATEGIES[i].case && !cfg.allow_case {
+                                continue; // такой «победитель» ломает TLS, подберём заново
+                            }
+                            map.insert(k.trim().to_string(), KeyState { winner: Some(i), fails: 0 });
+                        }
+                    }
+                }
+            }
+        }
+        if servers.is_empty() && cfg.sni_match {
+            // режим роутера: берём DNS из resolv.conf (локальный резолвер NDMS/dnsmasq)
+            if let Ok(t) = std::fs::read_to_string("/etc/resolv.conf") {
+                servers = net::parse_resolv_conf(&t);
+            }
+        }
+        let resolver = Resolver::new(servers, cfg.ipv4_only);
+        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(HashMap::new()), resolver })
+    }
+
+    /// Помним ли мы, что до этого IP обход не работает.
+    fn is_dead(&self, ip: IpAddr) -> bool {
+        if self.cfg.dead_ttl.is_zero() {
+            return false;
+        }
+        let mut d = self.dead.lock().unwrap();
+        match d.get(&ip) {
+            Some(until) if *until > Instant::now() => true,
+            Some(_) => {
+                d.remove(&ip);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn mark_dead(&self, ip: IpAddr) {
+        if self.cfg.dead_ttl.is_zero() {
+            return;
+        }
+        let now = Instant::now();
+        let mut d = self.dead.lock().unwrap();
+        if d.len() >= 1024 {
+            d.retain(|_, until| *until > now); // не даём таблице расти бесконечно
+        }
+        d.insert(ip, now + self.cfg.dead_ttl);
+    }
+
+    fn log(&self, f: impl FnOnce() -> String) {
+        if self.cfg.verbose {
+            eprintln!("{}", f());
+        }
+    }
+
+    /// Ключ, под которым запоминается стратегия; None — домен не из списка.
+    fn key_for(&self, host: &str, port: u16) -> Option<String> {
+        if !self.cfg.ports.contains(&port) {
+            return None;
+        }
+        if self.cfg.all {
+            return Some("*".into());
+        }
+        let h = host.to_ascii_lowercase();
+        self.cfg
+            .hosts
+            .iter()
+            .find(|d| h == **d || h.ends_with(&format!(".{d}")))
+            .cloned()
+    }
+
+    /// В каком порядке пробовать стратегии: сначала победитель, потом остальные.
+    fn order(&self, key: &str) -> Vec<usize> {
+        if let Some(i) = self.fixed {
+            return vec![i];
+        }
+        let w = self.state.lock().unwrap().get(key).and_then(|s| s.winner);
+        let usable = |i: usize| self.cfg.allow_case || !STRATEGIES[i].case;
+        let mut v = Vec::with_capacity(STRATEGIES.len());
+        if let Some(w) = w.filter(|i| usable(*i)) {
+            v.push(w);
+        }
+        v.extend((0..STRATEGIES.len()).filter(|i| Some(*i) != w && usable(*i)));
+        v
+    }
+
+    fn record_win(&self, key: &str, idx: usize) {
+        if self.fixed.is_some() {
+            return;
+        }
+        let changed = {
+            let mut st = self.state.lock().unwrap();
+            let e = st.entry(key.to_string()).or_default();
+            let c = e.winner != Some(idx);
+            e.winner = Some(idx);
+            e.fails = 0;
+            c
+        };
+        if changed {
+            self.log(|| format!("[learn] {key} = {}", STRATEGIES[idx].name));
+            self.save();
+        }
+    }
+
+    fn is_winner(&self, key: &str, idx: usize) -> bool {
+        self.state.lock().unwrap().get(key).and_then(|s| s.winner) == Some(idx)
+    }
+
+    /// Две неудачи подряд у победителя — забываем его и подбираем заново.
+    fn record_fail(&self, key: &str, idx: usize) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(e) = st.get_mut(key) {
+            if e.winner == Some(idx) {
+                e.fails += 1;
+                if e.fails >= 2 {
+                    e.winner = None;
+                    e.fails = 0;
+                }
+            }
+        }
+    }
+
+    fn save(&self) {
+        let Some(p) = &self.cfg.state_file else { return };
+        let mut lines: Vec<String> = {
+            let st = self.state.lock().unwrap();
+            st.iter()
+                .filter_map(|(k, s)| s.winner.map(|i| format!("{k}={}", STRATEGIES[i].name)))
+                .collect()
+        };
+        lines.sort();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(p, lines.join("\n") + "\n");
+    }
+}
+
+// ---------- прокси ----------
+
+async fn read_head(c: &mut TcpStream) -> io::Result<String> {
+    // читаем побайтно до \r\n\r\n, чтобы не «съесть» лишнее
+    let mut buf = Vec::with_capacity(256);
+    while !buf.ends_with(b"\r\n\r\n") {
+        if buf.len() > 8192 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        buf.push(c.read_u8().await?);
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+fn parse_connect(head: &str) -> Option<(String, u16)> {
+    let mut it = head.lines().next()?.split_whitespace();
+    if it.next()? != "CONNECT" {
+        return None;
+    }
+    let (h, p) = it.next()?.rsplit_once(':')?;
+    Some((h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse().ok()?))
+}
+
+/// Подключается к `host:port` через SOCKS5-прокси без пароля (например, локальный вход Xray).
+/// Домен передаётся прокси как есть, и он сам его разрешает; возвращает соединение,
+/// готовое к передаче данных.
+pub(crate) async fn socks5_connect(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
+    let bad = |m: String| io::Error::new(io::ErrorKind::Other, m);
+    let work = async {
+        let mut s = TcpStream::connect(proxy).await?;
+        let _ = s.set_nodelay(true);
+        s.write_all(&[5, 1, 0]).await?;
+        let mut r = [0u8; 2];
+        s.read_exact(&mut r).await?;
+        if r != [5, 0] {
+            return Err(bad("SOCKS5: прокси не принял вход без пароля".into()));
+        }
+        let mut req = vec![5, 1, 0];
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(a)) => {
+                req.push(1);
+                req.extend(a.octets());
+            }
+            Ok(IpAddr::V6(a)) => {
+                req.push(4);
+                req.extend(a.octets());
+            }
+            Err(_) => {
+                if host.len() > 255 {
+                    return Err(bad("SOCKS5: слишком длинное имя".into()));
+                }
+                req.push(3);
+                req.push(host.len() as u8);
+                req.extend(host.as_bytes());
+            }
+        }
+        req.extend(port.to_be_bytes());
+        s.write_all(&req).await?;
+        let mut h = [0u8; 4];
+        s.read_exact(&mut h).await?;
+        if h[0] != 5 || h[1] != 0 {
+            return Err(bad(format!("SOCKS5: прокси отказал (код {})", h[1])));
+        }
+        let skip = match h[3] {
+            1 => 4 + 2,
+            4 => 16 + 2,
+            3 => s.read_u8().await? as usize + 2,
+            _ => return Err(bad("SOCKS5: непонятный ответ прокси".into())),
+        };
+        let mut sink = vec![0u8; skip];
+        s.read_exact(&mut sink).await?;
+        Ok(s)
+    };
+    match timeout(Duration::from_secs(8), work).await {
+        Ok(r) => r,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "SOCKS5: прокси не ответил")),
+    }
+}
+
+/// Отдаёт соединение запасному пути: ClientHello уходит как есть (дробить незачем, он идёт в туннель),
+/// дальше прокладка. Err — запасной путь недоступен, клиенту ещё ничего не отправлено.
+async fn via_fallback(
+    client: &mut TcpStream,
+    proxy: &str,
+    host: &str,
+    port: u16,
+    first: &[u8],
+    on_ready: impl FnOnce(),
+) -> io::Result<()> {
+    let mut up = socks5_connect(proxy, host, port).await?;
+    up.write_all(first).await?;
+    on_ready(); // пишем в лог до прокладки, а не после закрытия соединения
+    let _ = copy_bidirectional(client, &mut up).await;
+    Ok(())
+}
+
+/// Отправляет сегменты и ждёт первые байты ответа. Ok(байты) — сервер что-то ответил.
+pub(crate) async fn send_and_probe(
+    up: &mut TcpStream,
+    segs: &[Vec<u8>],
+    delay: Duration,
+    probe: Duration,
+) -> Result<Vec<u8>, &'static str> {
+    for (i, s) in segs.iter().enumerate() {
+        if i > 0 {
+            sleep(delay).await;
+        }
+        up.write_all(s).await.map_err(|_| E_WRITE)?;
+        up.flush().await.map_err(|_| E_WRITE)?;
+    }
+    let mut buf = vec![0u8; 16 * 1024];
+    match timeout(probe, up.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            buf.truncate(n);
+            Ok(buf)
+        }
+        Ok(Ok(_)) => Err(E_CLOSED),
+        Ok(Err(_)) => Err(E_RESET),
+        Err(_) => Err(E_TIMEOUT),
+    }
+}
+
+/// Одна попытка: (при необходимости) новое соединение, отправка по стратегии, ожидание ServerHello.
+async fn attempt(
+    up: Option<TcpStream>,
+    addrs: &[SocketAddr],
+    first: &[u8],
+    st: &Strategy,
+    delay: Duration,
+    probe: Duration,
+    keepalive: bool,
+) -> Result<(TcpStream, Vec<u8>), &'static str> {
+    let mut up = match up {
+        Some(u) => u,
+        None => connect_any(addrs, Duration::from_millis(300), Duration::from_secs(5), keepalive)
+            .await
+            .map_err(|_| "не удалось подключиться")?,
+    };
+    let segs = build_segments(first, st);
+    let reply = send_and_probe(&mut up, &segs, delay, probe).await?;
+    if reply[0] != 0x16 {
+        return Err("в ответ пришёл не ServerHello");
+    }
+    Ok((up, reply))
+}
+
+struct Win {
+    up: TcpStream,
+    reply: Vec<u8>,
+}
+
+/// Перебирает стратегии. Без `hedge` — строго по очереди; с `hedge` следующая стратегия
+/// стартует через `hedge` (или сразу после неудачи предыдущей), первая ответившая побеждает.
+async fn race(
+    sh: &Shared,
+    key: &str,
+    host: &str,
+    port: u16,
+    first: Arc<Vec<u8>>,
+    order: &[usize],
+    addrs: Vec<SocketAddr>,
+    mut pending: Option<TcpStream>,
+) -> Option<Win> {
+    let cfg = &sh.cfg;
+    let hedged = !cfg.hedge.is_zero();
+    let deadline = Instant::now() + cfg.budget;
+    type Done = (usize, usize, Result<(TcpStream, Vec<u8>), &'static str>, u128);
+    let mut set: JoinSet<Done> = JoinSet::new();
+    let (mut next, mut next_at) = (0usize, Instant::now());
+    // неудача запомненного победителя засчитывается, только если другая стратегия
+    // на том же узле сработала; если не сработало ничего, виноват узел, а не стратегия
+    let mut failed_winner: Option<usize> = None;
+    loop {
+        if next > 0 && Instant::now() >= deadline {
+            next = order.len(); // бюджет исчерпан: новых стратегий не запускаем
+        }
+        if next < order.len() && Instant::now() >= next_at && (hedged || set.is_empty()) {
+            let (n, idx) = (next, order[next]);
+            next += 1;
+            next_at = Instant::now() + cfg.hedge;
+            let up = pending.take();
+            let (first, addrs) = (first.clone(), addrs.clone());
+            let (delay, probe, ka) = (cfg.delay, cfg.probe, cfg.keepalive);
+            set.spawn(async move {
+                let t0 = Instant::now();
+                let r = attempt(up, &addrs, &first, &STRATEGIES[idx], delay, probe, ka).await;
+                (n, idx, r, t0.elapsed().as_millis())
+            });
+            continue;
+        }
+        if set.is_empty() && next >= order.len() {
+            return None;
+        }
+        let wake = (hedged && next < order.len()).then_some(next_at);
+        tokio::select! {
+            r = set.join_next(), if !set.is_empty() => {
+                if let Some(Ok((n, idx, res, ms))) = r {
+                    let name = STRATEGIES[idx].name;
+                    match res {
+                        Ok((up, reply)) => {
+                            sh.log(|| format!("[ok] {host}:{port} {name} (попытка {}, {ms} мс)", n + 1));
+                            if let Some(f) = failed_winner {
+                                if f != idx {
+                                    sh.record_fail(key, f);
+                                }
+                            }
+                            sh.record_win(key, idx);
+                            return Some(Win { up, reply });
+                        }
+                        Err(why) => {
+                            sh.log(|| format!("[fail] {host}:{port} {name} → {why} ({ms} мс)"));
+                            if sh.is_winner(key, idx) {
+                                failed_winner = Some(idx);
+                            }
+                            next_at = Instant::now();
+                        }
+                    }
+                }
+            }
+            _ = async {
+                match wake {
+                    Some(t) => sleep_until(TInstant::from_std(t)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+}
+
+enum First {
+    /// целая первая TLS-запись (ClientHello)
+    Hello(Vec<u8>),
+    /// это не TLS-запись: уже прочитанные байты нужно отдать серверу как есть
+    Other(Vec<u8>),
+}
+
+async fn read_first(client: &mut TcpStream) -> io::Result<First> {
+    let mut hdr = [0u8; 5];
+    client.read_exact(&mut hdr).await?;
+    let len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+    if hdr[0] != 0x16 || len > 16_900 {
+        return Ok(First::Other(hdr.to_vec()));
+    }
+    let mut first = hdr.to_vec();
+    first.resize(5 + len, 0);
+    client.read_exact(&mut first[5..]).await?;
+    Ok(First::Hello(first))
+}
+
+async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
+    let head = read_head(&mut client).await?;
+    let Some((host, port)) = parse_connect(&head) else {
+        client
+            .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
+            .await?;
+        return Ok(());
+    };
+    let key = sh.key_for(&host, port);
+
+    let ips = match sh.resolver.lookup(&host, key.is_some()).await {
+        Ok(v) if !v.is_empty() => v,
+        _ => {
+            sh.log(|| format!("[dns] {host}: имя не разрешилось"));
+            client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await?;
+            return Ok(());
+        }
+    };
+    sh.log(|| format!("[dns] {host} → {}", ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+    let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
+    let upstream = match connect_any(&addrs, CONNECT_STAGGER, Duration::from_secs(10), sh.cfg.keepalive).await {
+        Ok(u) => u,
+        Err(e) => {
+            sh.log(|| format!("[connect] {host}:{port}: {e}"));
+            client
+                .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
+                .await?;
+            return Ok(());
+        }
+    };
+    let addr = upstream.peer_addr()?;
+    client
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+
+    let mut upstream = upstream;
+    let (key, host, first) = match key {
+        Some(key) => match read_first(&mut client).await? {
+            First::Hello(first) => (key, host, first),
+            First::Other(bytes) => {
+                upstream.write_all(&bytes).await?;
+                let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                return Ok(());
+            }
+        },
+        None => {
+            // обычный прямой путь; в режиме роутера сначала смотрим SNI
+            if !(sh.cfg.sni_match && sh.cfg.ports.contains(&port)) {
+                sh.log(|| format!("[direct] {host}:{port}"));
+                let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                return Ok(());
+            }
+            let got = match timeout(Duration::from_secs(3), read_first(&mut client)).await {
+                Ok(r) => r?,
+                Err(_) => {
+                    // клиент молчит (протокол, где первым говорит сервер) — просто прокладка
+                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                    return Ok(());
+                }
+            };
+            match got {
+                First::Hello(first) => {
+                    let sni = parse_sni(&first)
+                        .and_then(|s| first.get(5 + s.start..5 + s.start + s.len))
+                        .map(|b| String::from_utf8_lossy(b).to_ascii_lowercase());
+                    match sni.as_deref().and_then(|n| sh.key_for(n, port).map(|k| (k, n.to_string()))) {
+                        Some((key, name)) => {
+                            sh.log(|| format!("[sni] {host}:{port} → {name}"));
+                            (key, name, first)
+                        }
+                        None => {
+                            sh.log(|| format!("[direct] {host}:{port} sni={}", sni.as_deref().unwrap_or("-")));
+                            upstream.write_all(&first).await?;
+                            let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                            return Ok(());
+                        }
+                    }
+                }
+                First::Other(bytes) => {
+                    sh.log(|| format!("[direct] {host}:{port} не TLS"));
+                    upstream.write_all(&bytes).await?;
+                    let _ = copy_bidirectional(&mut client, &mut upstream).await;
+                    return Ok(());
+                }
+            }
+        }
+    };
+
+    // повторные соединения идут сначала на тот же адрес, остальные — запасные
+    let mut ordered = vec![addr];
+    ordered.extend(addrs.iter().copied().filter(|a| *a != addr));
+
+    let fb = sh.cfg.fallback.clone();
+    // этот узел недавно не отвечал ни на одну стратегию: сразу в запасной путь
+    if let Some(proxy) = &fb {
+        if sh.is_dead(addr.ip()) {
+            let ready = || sh.log(|| format!("[fallback] {host}:{port} ({}) через {proxy}: узел помечен глухим", addr.ip()));
+            match via_fallback(&mut client, proxy, &host, port, &first, ready).await {
+                Ok(()) => return Ok(()),
+                Err(e) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e}; пробую стратегии")),
+            }
+        }
+    }
+
+    let first = Arc::new(first);
+    let order = sh.order(&key);
+    let total = order.len();
+    match race(&sh, &key, &host, port, first.clone(), &order, ordered, Some(upstream)).await {
+        Some(mut w) => {
+            client.write_all(&w.reply).await?;
+            let _ = copy_bidirectional(&mut client, &mut w.up).await;
+        }
+        None => {
+            sh.log(|| format!("[giveup] {host}:{port}: ни одна из {total} стратегий не сработала"));
+            if let Some(proxy) = &fb {
+                sh.mark_dead(addr.ip());
+                let ready = || sh.log(|| format!("[fallback] {host}:{port} ({}) через {proxy}", addr.ip()));
+                if let Err(e) = via_fallback(&mut client, proxy, &host, port, &first, ready).await {
+                    sh.log(|| format!("[fallback-fail] {host}:{port}: {e}"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn serve(listener: TcpListener, sh: Arc<Shared>) -> io::Result<()> {
+    loop {
+        let (sock, _) = listener.accept().await?;
+        let sh = sh.clone();
+        tokio::spawn(async move {
+            if let Err(e) = handle(sock, sh.clone()).await {
+                sh.log(|| format!("[err] {e}"));
+            }
+        });
+    }
+}
+
+/// Запускает прокси в фоне и возвращает реальный адрес (удобно с портом 0).
+pub async fn start(cfg: Config) -> io::Result<SocketAddr> {
+    let listener = TcpListener::bind(&cfg.listen).await?;
+    let addr = listener.local_addr()?;
+    let sh = Arc::new(Shared::new(cfg)?);
+    tokio::spawn(serve(listener, sh));
+    Ok(addr)
+}
+
+/// Запускает прокси и работает, пока процесс не завершён.
+pub async fn run(cfg: Config) -> io::Result<()> {
+    let listener = TcpListener::bind(&cfg.listen).await?;
+    eprintln!("ytdpi слушает http://{}", listener.local_addr()?);
+    let sh = Arc::new(Shared::new(cfg)?);
+    if sh.cfg.mobile {
+        eprintln!(
+            "режим: мобильные сети (проба {} мс, внахлёст {} мс, DNS: {})",
+            sh.cfg.probe.as_millis(),
+            sh.cfg.hedge.as_millis(),
+            if sh.cfg.dns.is_empty() { "системный".to_string() } else { sh.cfg.dns.join(", ") }
+        );
+    }
+    serve(listener, sh).await
+}
+
+// ---------- тесты ----------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Минимальный синтетический ClientHello с SNI.
+    fn hello(host: &str) -> Vec<u8> {
+        let name = host.as_bytes();
+        let mut sn = vec![0u8];
+        sn.extend((name.len() as u16).to_be_bytes());
+        sn.extend(name);
+        let mut list = (sn.len() as u16).to_be_bytes().to_vec();
+        list.extend(sn);
+        let mut ext = vec![0, 0];
+        ext.extend((list.len() as u16).to_be_bytes());
+        ext.extend(list);
+        ext.extend([0, 0x0a, 0, 2, 0, 0x1d]); // ещё одно расширение после SNI
+
+        let mut body = vec![3, 3];
+        body.extend([7u8; 32]);
+        body.push(4);
+        body.extend([9u8; 4]); // session id
+        body.extend([0, 4, 0x13, 1, 0x13, 2]); // cipher suites
+        body.extend([1, 0]); // compression
+        body.extend((ext.len() as u16).to_be_bytes());
+        body.extend(ext);
+
+        let mut hs = vec![1, 0];
+        hs.extend((body.len() as u16).to_be_bytes());
+        hs.extend(body);
+        record([3, 1], &hs)
+    }
+
+    fn records(mut w: &[u8]) -> Vec<&[u8]> {
+        let mut v = vec![];
+        while !w.is_empty() {
+            let l = u16::from_be_bytes([w[3], w[4]]) as usize;
+            v.push(&w[5..5 + l]);
+            w = &w[5 + l..];
+        }
+        v
+    }
+
+    fn by_name(n: &str) -> &'static Strategy {
+        STRATEGIES.iter().find(|s| s.name == n).unwrap()
+    }
+
+    #[test]
+    fn finds_sni() {
+        let h = hello("www.youtube.com");
+        let s = parse_sni(&h).unwrap();
+        assert_eq!(&h[5 + s.start..5 + s.start + s.len], b"www.youtube.com");
+    }
+
+    #[test]
+    fn every_strategy_keeps_the_payload_intact() {
+        let h = hello("rr1---sn-abc.googlevideo.com");
+        for st in STRATEGIES {
+            let wire = build_segments(&h, st).concat();
+            let payload: Vec<u8> = records(&wire).concat();
+            if st.case {
+                // регистр SNI меняется намеренно, всё остальное — байт в байт
+                assert_eq!(payload.to_ascii_lowercase(), h[5..].to_ascii_lowercase(), "стратегия {}", st.name);
+            } else {
+                assert_eq!(payload, &h[5..], "стратегия {}", st.name);
+            }
+        }
+    }
+
+    #[test]
+    fn strategy_names_are_unique_and_none_is_last() {
+        let mut names: Vec<_> = STRATEGIES.iter().map(|s| s.name).collect();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), STRATEGIES.len());
+        assert_eq!(STRATEGIES.last().unwrap().name, "none");
+    }
+
+    #[test]
+    fn tlsrec_hides_full_sni_from_first_record() {
+        let h = hello("www.youtube.com");
+        let segs = build_segments(&h, by_name("tlsrec-sni-mid"));
+        let wire = segs.concat();
+        let recs = records(&wire);
+        assert_eq!(recs.len(), 2);
+        assert!(!String::from_utf8_lossy(recs[0]).contains("youtube"));
+    }
+
+    #[test]
+    fn three_cuts_gives_four_records() {
+        let h = hello("www.youtube.com");
+        let wire = build_segments(&h, by_name("tlsrec-3cuts")).concat();
+        assert_eq!(records(&wire).len(), 4);
+    }
+
+    #[test]
+    fn tiny_strategies_make_many_pieces() {
+        let h = hello("www.youtube.com");
+        let wire = build_segments(&h, by_name("tlsrec-tiny")).concat();
+        assert_eq!(records(&wire).len(), 7);
+        let segs = build_segments(&h, by_name("split-tiny"));
+        assert_eq!(segs.len(), 6);
+        assert!(segs.iter().all(|s| !String::from_utf8_lossy(s).contains("youtube")));
+    }
+
+    #[test]
+    fn sni_end_cut_lands_one_byte_before_the_end() {
+        let h = hello("www.youtube.com");
+        static ST: Strategy = s("t", &[Pos::SniEnd(-1)], &[]);
+        let wire = build_segments(&h, &ST).concat();
+        let recs = records(&wire);
+        assert_eq!(recs.len(), 2);
+        let sni = parse_sni(&h).unwrap();
+        assert_eq!(recs[0].len(), sni.start + sni.len - 1);
+    }
+
+    #[test]
+    fn case_strategy_changes_only_the_sni_letters() {
+        let h = hello("www.youtube.com");
+        let wire = build_segments(&h, by_name("case")).concat();
+        let txt = String::from_utf8_lossy(&wire).into_owned();
+        assert!(txt.contains("wWw.yOuTuBe.cOm"), "{txt:?}");
+        assert_eq!(wire.len(), h.len());
+        assert_eq!(wire.to_ascii_lowercase(), h.to_ascii_lowercase());
+    }
+
+    #[test]
+    fn tcp_split_makes_segments_and_hides_sni() {
+        let h = hello("www.youtube.com");
+        let segs = build_segments(&h, by_name("split-sni+1"));
+        assert_eq!(segs.len(), 2);
+        assert!(!String::from_utf8_lossy(&segs[0]).contains("youtube"));
+        assert_eq!(build_segments(&h, by_name("split-3way")).len(), 4);
+    }
+
+    #[test]
+    fn none_is_passthrough() {
+        let h = hello("www.youtube.com");
+        assert_eq!(build_segments(&h, by_name("none")), vec![h]);
+    }
+
+    #[test]
+    fn synthetic_hello_is_well_formed() {
+        let h = synthetic_hello("www.youtube.com");
+        assert_eq!(h[0], 0x16);
+        assert_eq!(u16::from_be_bytes([h[3], h[4]]) as usize, h.len() - 5);
+        let hs_len = ((h[6] as usize) << 16) | ((h[7] as usize) << 8) | h[8] as usize;
+        assert_eq!(hs_len, h.len() - 9);
+        let s = parse_sni(&h).unwrap();
+        assert_eq!(&h[5 + s.start..5 + s.start + s.len], b"www.youtube.com");
+        for st in STRATEGIES {
+            // и все стратегии работают на нём без паники
+            assert!(!build_segments(&h, st).is_empty());
+        }
+    }
+
+    #[test]
+    fn winner_goes_first_and_is_forgotten_after_two_failures() {
+        let sh = Shared::new(Config::default()).unwrap();
+        assert_eq!(sh.order("k")[0], 0);
+        sh.record_win("k", 3);
+        let o = sh.order("k");
+        assert_eq!(o[0], 3);
+        assert_eq!(o.len(), STRATEGIES.iter().filter(|s| !s.case).count());
+        sh.record_fail("k", 3);
+        assert_eq!(sh.order("k")[0], 3); // одной неудачи мало
+        sh.record_fail("k", 3);
+        assert_eq!(sh.order("k")[0], 0);
+    }
+
+    #[test]
+    fn hostlist_matching() {
+        let sh = Shared::new(Config::default()).unwrap();
+        assert_eq!(sh.key_for("www.youtube.com", 443).as_deref(), Some("youtube.com"));
+        assert_eq!(sh.key_for("RR1.googlevideo.com", 443).as_deref(), Some("googlevideo.com"));
+        assert!(sh.key_for("notyoutube.com", 443).is_none());
+        assert!(sh.key_for("example.com", 443).is_none());
+        assert!(sh.key_for("youtube.com", 80).is_none());
+    }
+
+    #[test]
+    fn unknown_strategy_is_an_error() {
+        let cfg = Config { strategy: Some("нет-такой".into()), ..Config::default() };
+        assert!(Shared::new(cfg).is_err());
+    }
+
+    #[test]
+    fn mobile_profile_fills_defaults_but_respects_explicit_flags() {
+        let mut c = Config::default();
+        let mut it = ["--probe-ms", "2000", "--mobile", "--dns", "system"].iter().map(|s| s.to_string());
+        while let Some(a) = it.next() {
+            assert!(apply_flag(&mut c, &a, &mut it).unwrap());
+        }
+        c.finalize();
+        assert_eq!(c.probe, Duration::from_millis(2000)); // задано явно — профиль не трогает
+        assert!(c.dns.is_empty()); // "system" тоже явный выбор
+        assert_eq!(c.hedge, Duration::from_millis(700));
+        assert_eq!(c.budget, Duration::from_secs(30));
+        assert!(c.keepalive);
+        let mut d = Config::default();
+        d.mobile = true;
+        d.finalize();
+        assert_eq!(d.probe, Duration::from_millis(3000));
+        assert_eq!(d.dns, vec!["8.8.8.8".to_string(), "1.1.1.1".to_string()]);
+    }
+
+    fn cfg_from(args: &[String]) -> Config {
+        let mut c = Config::default();
+        let mut it = args.iter().cloned();
+        while let Some(a) = it.next() {
+            assert!(apply_flag(&mut c, &a, &mut it).unwrap(), "флаг {a}");
+        }
+        c
+    }
+
+    fn flags(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn router_profile_is_fast_and_respects_explicit_flags() {
+        let mut c = cfg_from(&flags(&["--sni"]));
+        c.finalize();
+        assert_eq!(c.probe, Duration::from_millis(1000));
+        assert_eq!(c.hedge, Duration::from_millis(250));
+        assert_eq!(c.budget, Duration::from_millis(4000));
+
+        let mut c = cfg_from(&flags(&["--sni", "--fallback", "127.0.0.1:1"]));
+        c.finalize();
+        assert_eq!(c.hedge, Duration::from_millis(200));
+        assert_eq!(c.budget, Duration::from_millis(2000));
+
+        let mut c = cfg_from(&flags(&["--sni", "--fallback", "127.0.0.1:1", "--hedge-ms", "0", "--probe-ms", "1500"]));
+        c.finalize();
+        assert!(c.hedge.is_zero());
+        assert_eq!(c.probe, Duration::from_millis(1500));
+
+        // без --sni (обычный режим) всё остаётся как было
+        let mut c = cfg_from(&flags(&[]));
+        c.finalize();
+        assert_eq!(c.probe, Duration::from_millis(1500));
+        assert!(c.hedge.is_zero());
+    }
+
+    #[test]
+    fn dead_ip_cache_expires_and_can_be_disabled() {
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let mut cfg = Config::default();
+        cfg.dead_ttl = Duration::from_millis(60);
+        let sh = Shared::new(cfg).unwrap();
+        assert!(!sh.is_dead(ip));
+        sh.mark_dead(ip);
+        assert!(sh.is_dead(ip));
+        assert!(!sh.is_dead("203.0.113.8".parse().unwrap()));
+        std::thread::sleep(Duration::from_millis(90));
+        assert!(!sh.is_dead(ip));
+
+        let mut cfg = Config::default();
+        cfg.dead_ttl = Duration::ZERO;
+        let sh = Shared::new(cfg).unwrap();
+        sh.mark_dead(ip);
+        assert!(!sh.is_dead(ip));
+    }
+
+    /// Минимальный SOCKS5-сервер для тестов: запоминает, куда просили подключиться, и что прислали следом.
+    async fn mock_socks(replies: bool) -> (SocketAddr, Arc<Mutex<Vec<(String, u16, Vec<u8>)>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen: Arc<Mutex<Vec<(String, u16, Vec<u8>)>>> = Arc::new(Mutex::new(vec![]));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    s.read_exact(&mut g).await.unwrap();
+                    assert_eq!(g, [5, 1, 0]);
+                    s.write_all(&[5, 0]).await.unwrap();
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await.unwrap();
+                    assert_eq!(&h[..3], &[5, 1, 0]);
+                    let host = match h[3] {
+                        1 => {
+                            let mut a = [0u8; 4];
+                            s.read_exact(&mut a).await.unwrap();
+                            IpAddr::from(a).to_string()
+                        }
+                        3 => {
+                            let n = s.read_u8().await.unwrap() as usize;
+                            let mut b = vec![0u8; n];
+                            s.read_exact(&mut b).await.unwrap();
+                            String::from_utf8(b).unwrap()
+                        }
+                        t => panic!("тип адреса {t}"),
+                    };
+                    let mut p = [0u8; 2];
+                    s.read_exact(&mut p).await.unwrap();
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    // ClientHello: заголовок записи + тело
+                    let mut hdr = [0u8; 5];
+                    s.read_exact(&mut hdr).await.unwrap();
+                    let mut body = vec![0u8; u16::from_be_bytes([hdr[3], hdr[4]]) as usize];
+                    s.read_exact(&mut body).await.unwrap();
+                    let mut got = hdr.to_vec();
+                    got.extend(body);
+                    seen.lock().unwrap().push((host, u16::from_be_bytes(p), got));
+                    if replies {
+                        s.write_all(&[0x16, 3, 3, 0, 1, 2]).await.unwrap();
+                    }
+                    let mut sink = [0u8; 64];
+                    while matches!(s.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_sends_domain_and_ip_requests() {
+        let (addr, seen) = mock_socks(true).await;
+        let proxy = addr.to_string();
+        let mut s = socks5_connect(&proxy, "rr4---sn-x.googlevideo.com", 443).await.unwrap();
+        s.write_all(&hello("rr4---sn-x.googlevideo.com")).await.unwrap();
+        let mut r = [0u8; 6];
+        s.read_exact(&mut r).await.unwrap();
+        assert_eq!(r[0], 0x16);
+        let mut s = socks5_connect(&proxy, "192.0.2.9", 8443).await.unwrap();
+        s.write_all(&hello("a.example")).await.unwrap();
+        s.read_exact(&mut r).await.unwrap();
+        let v = seen.lock().unwrap();
+        assert_eq!((v[0].0.as_str(), v[0].1), ("rr4---sn-x.googlevideo.com", 443));
+        assert_eq!((v[1].0.as_str(), v[1].1), ("192.0.2.9", 8443));
+        assert_eq!(v[0].2, hello("rr4---sn-x.googlevideo.com"));
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_fails_cleanly_when_proxy_is_down() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        drop(l);
+        assert!(socks5_connect(&addr.to_string(), "a.example", 443).await.is_err());
+    }
+
+    /// Сервер, который принимает соединения и молчит (как узел, у которого режется рукопожатие);
+    /// считает, сколько байт каждое соединение успело прислать.
+    async fn silent_server() -> (SocketAddr, Arc<Mutex<Vec<usize>>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let counts: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(vec![]));
+        let c2 = counts.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let c = c2.clone();
+                tokio::spawn(async move {
+                    let mut total = 0;
+                    let mut buf = [0u8; 4096];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        total += n;
+                    }
+                    c.lock().unwrap().push(total);
+                });
+            }
+        });
+        (addr, counts)
+    }
+
+    async fn connect_via_proxy(proxy: SocketAddr, target: SocketAddr, host: &str) -> (TcpStream, Duration, Vec<u8>) {
+        let t0 = Instant::now();
+        let mut c = TcpStream::connect(proxy).await.unwrap();
+        c.write_all(format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        let head = read_head(&mut c).await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        c.write_all(&hello(host)).await.unwrap();
+        let mut r = vec![0u8; 6];
+        timeout(Duration::from_secs(5), c.read_exact(&mut r)).await.expect("ответ не пришёл").unwrap();
+        (c, t0.elapsed(), r)
+    }
+
+    #[tokio::test]
+    async fn giveup_goes_to_fallback_and_dead_node_skips_strategies() {
+        let (silent, counts) = silent_server().await;
+        let (socks, seen) = mock_socks(true).await;
+        let args = flags(&[
+            "--listen", "127.0.0.1:0", "--hosts", "blocked.example", "--ports", &silent.port().to_string(),
+            "--sni", "--probe-ms", "200", "--hedge-ms", "20", "--budget-ms", "1000",
+            "--fallback", &socks.to_string(), "--dead-ttl-s", "60",
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        // «запомненный победитель» не должен пострадать от узла, на котором не работает ничего
+        sh.record_win("blocked.example", 3);
+        tokio::spawn(serve(listener, sh.clone()));
+
+        let (_c1, t1, r1) = connect_via_proxy(proxy, silent, "x.blocked.example").await;
+        assert_eq!(r1[0], 0x16);
+        assert!(t1 >= Duration::from_millis(200), "перебор стратегий должен был занять время: {t1:?}");
+        assert!(sh.is_dead(silent.ip()));
+        assert!(sh.is_winner("blocked.example", 3), "победитель не должен забываться из-за глухого узла");
+        {
+            let v = seen.lock().unwrap();
+            assert_eq!(v.len(), 1);
+            assert_eq!((v[0].0.as_str(), v[0].1), ("x.blocked.example", silent.port()));
+            assert_eq!(v[0].2, hello("x.blocked.example"), "в запасной путь ClientHello уходит как есть");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let with_data = |c: &Arc<Mutex<Vec<usize>>>| c.lock().unwrap().iter().filter(|n| **n > 0).count();
+        let before = with_data(&counts);
+        assert!(before >= 1, "стратегии должны были что-то отправить на молчащий сервер");
+
+        // второе соединение к тому же узлу: без перебора, сразу запасной путь
+        let (_c2, t2, r2) = connect_via_proxy(proxy, silent, "y.blocked.example").await;
+        assert_eq!(r2[0], 0x16);
+        assert!(t2 < Duration::from_millis(150), "глухой узел должен обходиться мгновенно: {t2:?}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(with_data(&counts), before, "на глухой узел не должно уходить ни одной пробы");
+    }
+
+    #[tokio::test]
+    async fn without_fallback_giveup_just_closes() {
+        let (silent, _) = silent_server().await;
+        let args = flags(&[
+            "--listen", "127.0.0.1:0", "--hosts", "blocked.example", "--ports", &silent.port().to_string(),
+            "--sni", "--strategy", "none", "--probe-ms", "150", "--hedge-ms", "0", "--budget-ms", "500",
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh.clone()));
+        let mut c = TcpStream::connect(proxy).await.unwrap();
+        c.write_all(format!("CONNECT {silent} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        read_head(&mut c).await.unwrap();
+        c.write_all(&hello("a.blocked.example")).await.unwrap();
+        let mut b = [0u8; 8];
+        let n = timeout(Duration::from_secs(3), c.read(&mut b)).await.expect("соединение должно закрыться").unwrap();
+        assert_eq!(n, 0);
+        assert!(!sh.is_dead(silent.ip()), "без запасного пути узел глухим не помечаем");
+    }
+
+    #[tokio::test]
+    async fn dead_node_with_broken_fallback_still_tries_strategies() {
+        // «хороший» узел: на любой ClientHello отвечает записью handshake
+        let good = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good_addr = good.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = good.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s.write_all(&[0x16, 3, 3, 0, 1, 2]).await;
+                    }
+                    let mut sink = [0u8; 64];
+                    while matches!(s.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_proxy = closed.local_addr().unwrap();
+        drop(closed);
+        let args = flags(&[
+            "--listen", "127.0.0.1:0", "--hosts", "blocked.example", "--ports", &good_addr.port().to_string(),
+            "--sni", "--strategy", "none", "--fallback", &dead_proxy.to_string(),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        sh.mark_dead(good_addr.ip());
+        tokio::spawn(serve(listener, sh));
+        let (_c, _t, r) = connect_via_proxy(proxy, good_addr, "a.blocked.example").await;
+        assert_eq!(r[0], 0x16);
+    }
+
+    #[test]
+    fn case_strategies_are_never_in_auto_order() {
+        let sh = Shared::new(Config::default()).unwrap();
+        let order = sh.order("googlevideo.com");
+        assert!(!order.is_empty());
+        assert!(order.iter().all(|i| !STRATEGIES[*i].case), "case* не должны участвовать в автоподборе");
+        // но none остаётся последней
+        assert_eq!(STRATEGIES[*order.last().unwrap()].name, "none");
+        // а при явном разрешении возвращаются
+        let mut cfg = Config::default();
+        cfg.allow_case = true;
+        let sh = Shared::new(cfg).unwrap();
+        assert!(sh.order("x").iter().any(|i| STRATEGIES[*i].case));
+        // явная фиксированная стратегия работает как раньше
+        let mut cfg = Config::default();
+        cfg.strategy = Some("case".into());
+        let sh = Shared::new(cfg).unwrap();
+        assert_eq!(sh.order("x").len(), 1);
+    }
+
+    #[test]
+    fn saved_case_winner_is_ignored() {
+        let path = std::env::temp_dir().join(format!("ytdpi-state-{}.txt", std::process::id()));
+        std::fs::write(&path, "googlevideo.com=case+tlsrec-sni-mid\nwww.youtube.com=tlsrec-sni-mid\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.state_file = Some(path.clone());
+        let sh = Shared::new(cfg).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(sh.state.lock().unwrap().get("googlevideo.com").is_none(), "победитель case* должен быть отброшен");
+        let o = sh.order("googlevideo.com");
+        assert_eq!(STRATEGIES[o[0]].name, "tlsrec-sni-mid", "порядок начинается с первой обычной стратегии");
+        assert_eq!(sh.state.lock().unwrap().get("www.youtube.com").and_then(|s| s.winner), Some(0));
+    }
+
+    #[test]
+    fn bad_dns_is_an_error() {
+        let cfg = Config { dns: vec!["не-адрес".into()], ..Config::default() };
+        assert!(Shared::new(cfg).is_err());
+    }
+}

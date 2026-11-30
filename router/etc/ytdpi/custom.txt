@@ -1,0 +1,6 @@
+# Свои домены для обхода, по одному в строке (формат как в /opt/share/ytdpi/lists/*.txt).
+# Подключаются всегда; при обновлении пакета этот файл не перезаписывается.
+# После правки: /opt/etc/init.d/S52ytdpi restart && ytdpi-xray
+# Примеры:
+#messenger.com
+#full:cdn.example.com

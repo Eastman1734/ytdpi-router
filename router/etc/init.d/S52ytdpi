@@ -1,0 +1,94 @@
+#!/bin/sh
+# ytdpi: обход DPI для выбранных сайтов (YouTube и другие). Entware (Keenetic / Netcraze).
+# Слушает 127.0.0.1:18080 как HTTP CONNECT-прокси; в него Xray направляет трафик нужных доменов.
+# Домены берутся из профилей (PROFILES в ytdpi.conf) и custom.txt, см. /opt/share/ytdpi/lists/.
+# Команды: start | stop | restart | status | check   (check — запустить, только если не запущен; для cron)
+
+PREFIX=${PREFIX:-/opt}
+PATH=/opt/sbin:/opt/bin:/opt/usr/sbin:/opt/usr/bin:/usr/sbin:/usr/bin:/sbin:/bin
+NAME=ytdpi
+BIN=${BIN:-$PREFIX/usr/bin/ytdpi}
+CONF=${CONF:-$PREFIX/etc/ytdpi/ytdpi.conf}
+PIDFILE=${PIDFILE:-$PREFIX/var/run/ytdpi.pid}
+STATE=${STATE:-$PREFIX/etc/ytdpi/state.txt}
+LOGFILE=${LOGFILE:-$PREFIX/var/log/ytdpi.log}
+
+LISTEN="127.0.0.1:18080"
+MARK=255
+PROFILES="youtube"
+EXTRA_HOSTS=""
+FALLBACK="127.0.0.1:18081"
+EXTRA_ARGS=""
+LOG=0
+# shellcheck source=/dev/null
+[ -f "$CONF" ] && . "$CONF"
+# shellcheck source=/dev/null
+[ -f "$PREFIX/share/ytdpi/lib.sh" ] && . "$PREFIX/share/ytdpi/lib.sh"
+
+# домены: профили + custom.txt (+ устаревший EXTRA_HOSTS из старых конфигов)
+hosts() {
+  h=""
+  command -v yt_hosts_csv > /dev/null 2>&1 && h=$(yt_hosts_csv)
+  if [ -n "$EXTRA_HOSTS" ]; then
+    if [ -n "$h" ]; then h="$h,$EXTRA_HOSTS"; else h="$EXTRA_HOSTS"; fi
+  fi
+  echo "$h"
+}
+
+is_running() {
+  [ -f "$PIDFILE" ] || return 1
+  pid=$(cat "$PIDFILE" 2>/dev/null)
+  case "$pid" in '' | *[!0-9]*) return 1 ;; esac
+  [ -r "/proc/$pid/cmdline" ] || return 1
+  [ "$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -n 1)" = "$BIN" ]
+}
+
+start() {
+  if is_running; then echo "$NAME уже запущен"; return 0; fi
+  [ -x "$BIN" ] || { echo "$NAME: нет исполняемого файла $BIN" >&2; return 1; }
+  mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$STATE")"
+
+  H=$(hosts)
+  args="--listen $LISTEN --sni --state $STATE"
+  [ -n "$H" ] && args="$args --add-hosts $H"
+  [ "$MARK" != "0" ] && args="$args --mark $MARK"
+  [ -n "$FALLBACK" ] && args="$args --fallback $FALLBACK"
+
+  if [ "$LOG" = "1" ]; then
+    mkdir -p "$(dirname "$LOGFILE")"
+    # не даём логу разрастись (на роутере маленький /opt)
+    if [ -f "$LOGFILE" ] && [ "$(wc -c < "$LOGFILE")" -gt 1048576 ]; then : > "$LOGFILE"; fi
+    nohup "$BIN" $args -v $EXTRA_ARGS >> "$LOGFILE" 2>&1 &
+  else
+    nohup "$BIN" $args $EXTRA_ARGS > /dev/null 2>&1 &
+  fi
+  echo $! > "$PIDFILE"
+  sleep 1
+  if is_running; then
+    echo "$NAME запущен ($LISTEN), профили: $PROFILES"
+  else
+    echo "$NAME не запустился (проверь: $BIN --help; LOG=1 в $CONF)" >&2
+    rm -f "$PIDFILE"
+    return 1
+  fi
+}
+
+stop() {
+  if ! is_running; then echo "$NAME не запущен"; rm -f "$PIDFILE"; return 0; fi
+  kill -15 "$(cat "$PIDFILE")" 2>/dev/null
+  i=0
+  while is_running && [ $i -lt 10 ]; do sleep 1; i=$((i + 1)); done
+  if is_running; then kill -9 "$(cat "$PIDFILE")" 2>/dev/null; fi
+  rm -f "$PIDFILE"
+  echo "$NAME остановлен"
+}
+
+case "$1" in
+  start) start ;;
+  stop) stop ;;
+  restart) stop; start ;;
+  status) if is_running; then echo "$NAME работает (pid $(cat "$PIDFILE")), профили: $PROFILES"; else echo "$NAME остановлен"; exit 1; fi ;;
+  check) is_running || start ;;
+  hosts) hosts | tr ',' '\n' ;;
+  *) echo "Использование: $0 {start|stop|restart|status|check|hosts}"; exit 2 ;;
+esac

@@ -1,0 +1,5 @@
+src/target/
+dist/
+*.new
+__pycache__/
+*.pyc

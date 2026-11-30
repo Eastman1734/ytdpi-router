@@ -1,0 +1,12 @@
+{
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {"type": "field", "inboundTag": ["redirect", "tproxy"], "outboundTag": "block", "network": "udp", "port": "135,137,138,139"},
+      {"type": "field", "inboundTag": ["redirect", "tproxy"], "outboundTag": "direct", "domain": ["domain:example.ru"]},
+      {"type": "field", "inboundTag": ["redirect", "tproxy"], "outboundTag": "vless-reality-xhttp", "domain": ["domain:instagram.com", "domain:t.me"]},
+      {"type": "field", "inboundTag": ["redirect", "tproxy"], "outboundTag": "block", "network": "udp", "port": "443"},
+      {"type": "field", "inboundTag": ["redirect", "tproxy"], "outboundTag": "direct", "network": "tcp,udp"}
+    ]
+  }
+}

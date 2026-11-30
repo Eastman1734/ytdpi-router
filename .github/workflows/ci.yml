@@ -1,0 +1,39 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  shell:
+    name: скрипты (shellcheck + тесты)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Зависимости
+        run: sudo apt-get update && sudo apt-get install -y shellcheck jq curl
+      - name: Синтаксис и shellcheck
+        run: |
+          for f in install.sh scripts/make-release.sh router/etc/init.d/S52ytdpi router/share/ytdpi/*.sh tests/*.sh; do
+            sh -n "$f"
+          done
+          shellcheck -s sh -S warning install.sh scripts/make-release.sh router/etc/init.d/S52ytdpi router/share/ytdpi/*.sh
+      - name: Xray для проверки конфигов
+        run: |
+          curl -fsSL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          unzip -q xray.zip xray
+          echo "XRAY_BIN=$PWD/xray" >> "$GITHUB_ENV"
+      - name: Тесты установщика
+        run: sh tests/test-install.sh
+      - name: Тесты ytdpi-xray (с настоящим xray run -test)
+        run: sh tests/test-apply.sh
+
+  rust:
+    name: ytdpi (cargo test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Тесты
+        working-directory: src
+        run: cargo test --locked --lib --bin ytdpi
