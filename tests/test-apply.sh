@@ -43,7 +43,7 @@ XK
 }
 setprof() { printf 'PROFILES="%s"\n' "$1" > "$T/opt/etc/ytdpi/ytdpi.conf"; }
 run() {
-  PREFIX="$T/opt" XRAY_DIRS="$T/xray/configs" YTDPI_INIT="$T/init/S52ytdpi" EXTRA_PATH="$T/bin:$JQDIR" REVERT_AFTER="${REVERT_AFTER:-300}" \
+  PREFIX="$T/opt" XRAY_DIRS="${XDIRS:-$T/xray/configs}" YTDPI_INIT="$T/init/S52ytdpi" EXTRA_PATH="$T/bin:$JQDIR" REVERT_AFTER="${REVERT_AFTER:-300}" \
     sh "$T/opt/share/ytdpi/apply-xray.sh" "$@"
 }
 RT="$T/xray/configs/05_routing.json"
@@ -114,6 +114,22 @@ fresh noinb; setprof "youtube"
 run > "$T/out.txt" 2>&1; rc=$?
 [ $rc -eq 0 ] && grep -q "запасной путь не настраиваю" "$T/out.txt" && ok "без 03_inbounds.json: правила есть, запасной путь пропущен" || { bad "без 03_inbounds.json"; cat "$T/out.txt"; }
 [ "$(rules '[.routing.rules[] | select((.inboundTag // []) | index("ytdpi-fallback") != null)] | length')" = 0 ] && ok "правила запасного входа не создано" || bad "создано правило запасного входа без входа"
+
+echo "== папки-псевдонимы (один каталог под двумя путями)"
+fresh; setprof "youtube meta"
+mkdir -p "$T/xray/configs2"; for f in "$T"/xray/configs/*.json; do ln "$f" "$T/xray/configs2/$(basename "$f")"; done
+XDIRS="$T/xray/configs $T/xray/configs2" run > "$T/out.txt" 2>&1; rc=$?
+[ $rc -eq 0 ] && ok "apply на папках-псевдонимах: код 0" || { bad "apply на папках-псевдонимах: код $rc"; cat "$T/out.txt"; }
+[ "$(grep -c 'бэкапы:' "$T/out.txt")" = 1 ] && ok "папка обработана один раз (одна строка про бэкапы)" || bad "псевдоним обработан дважды"
+[ ! -e "$T/xray/configs2.ytdpi-bak" ] && ok "лишнего комплекта бэкапов нет" || bad "создан бэкап псевдонима"
+XDIRS="$T/xray/configs $T/xray/configs2" run status 2>&1 | grep -c '^/' | grep -qx 1 && ok "status показывает папку один раз" || bad "status показал папку дважды"
+XDIRS="$T/xray/configs $T/xray/configs2" run confirm > /dev/null 2>&1
+fresh; setprof "youtube meta"
+mkdir -p "$T/xray/configs2"; cp "$T"/xray/configs/*.json "$T/xray/configs2/"
+XDIRS="$T/xray/configs $T/xray/configs2" run > "$T/out.txt" 2>&1
+[ "$(grep -c 'бэкапы:' "$T/out.txt")" = 2 ] && ok "две разные папки (копии) обрабатываются обе" || bad "разные папки склеились"
+check "вторая настоящая папка тоже получила правила" jq -e 'any(.routing.rules[]; .ruleTag == "ytdpi-tcp")' "$T/xray/configs2/05_routing.json"
+XDIRS="$T/xray/configs $T/xray/configs2" run confirm > /dev/null 2>&1
 
 echo
 echo "проверок: $N, провалено: $FAIL"

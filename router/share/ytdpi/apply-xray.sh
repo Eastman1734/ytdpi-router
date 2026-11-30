@@ -52,14 +52,26 @@ def legacy_patch: ((.domain // []) == ["domain:googlevideo.com","domain:c.youtub
 def isfb($t): ((.inboundTag // []) | index($t)) != null;
 '
 
-# каждая физическая папка один раз: на Keenetic /storage/etc/xray/configs нередко та же папка, что /opt/etc/xray/configs
+# каждая физическая папка один раз. Папки-псевдонимы (на Keenetic /storage/etc/xray/configs и /opt/etc/xray/configs
+# могут быть одним и тем же каталогом под двумя путями) путь не склеивает, поэтому сравниваем ещё inode файлов
+# 04/05 и содержимое: совпало всё, значит, это одна и та же папка.
 list_dirs() {
   seen=""
+  pairs=""
   for d in $DIRS; do
     [ -f "$d/$OUT_FILE" ] && [ -f "$d/$RT_FILE" ] || continue
     real=$(cd "$d" 2>/dev/null && pwd -P) || real="$d"
     case " $seen " in *" $real "*) continue ;; esac
+    ino=$(ls -i "$d/$RT_FILE" "$d/$OUT_FILE" 2> /dev/null | awk '{printf "%s-", $1}')
+    dup=0
+    if [ -n "$ino" ]; then
+      for p in $pairs; do
+        [ "${p%%:*}" = "$ino" ] && cmp -s "${p#*:}/$RT_FILE" "$d/$RT_FILE" && dup=1
+      done
+    fi
+    [ "$dup" = 1 ] && continue
     seen="$seen $real"
+    pairs="$pairs $ino:$d"
     echo "$d"
   done
 }
@@ -105,6 +117,9 @@ backup_dirs() {
   done
 }
 
+# папка попадает в список изменённых один раз, сколько бы файлов в ней ни поменялось
+add_change() { case " $CHANGES " in *" $1 "*) ;; *) CHANGES="$CHANGES $1" ;; esac; }
+
 need_jq() { command -v jq > /dev/null 2>&1 || die "нет jq. Установи: opkg install jq"; }
 
 case "$1" in
@@ -149,7 +164,7 @@ case "$1" in
         jq --arg fb "$FB_TAG" '.inbounds |= map(select(.tag != $fb))' "$d/$IN_FILE" > "$w/$IN_FILE" || die "jq: $IN_FILE"
       fi
       for f in $OUT_FILE $RT_FILE $IN_FILE; do
-        [ -f "$w/$f" ] && ! same "$d/$f" "$w/$f" && CHANGES="$CHANGES $d"
+        [ -f "$w/$f" ] && ! same "$d/$f" "$w/$f" && add_change "$d"
       done
     done
     if [ -z "$CHANGES" ]; then echo "В Xray нет правок ytdpi, убирать нечего."; rm -rf "$W"; exit 0; fi
@@ -232,7 +247,7 @@ for d in $DIRLIST; do
     "$d/$RT_FILE" > "$w/$RT_FILE" || die "jq: $RT_FILE"
 
   for f in $OUT_FILE $RT_FILE $IN_FILE; do
-    [ -f "$w/$f" ] && ! same "$d/$f" "$w/$f" && CHANGES="$CHANGES $d"
+    [ -f "$w/$f" ] && ! same "$d/$f" "$w/$f" && add_change "$d"
   done
 done
 
