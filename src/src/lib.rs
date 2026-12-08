@@ -322,6 +322,7 @@ const P_BUDGET: u32 = 2;
 const P_HEDGE: u32 = 4;
 const P_DNS: u32 = 8;
 const P_DEAD: u32 = 16;
+const P_CONNECT: u32 = 32;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -360,6 +361,8 @@ pub struct Config {
     pub allow_case: bool,
     /// сколько помнить, что у IP не работает ни одна стратегия
     pub dead_ttl: Duration,
+    /// сколько ждать установки TCP-соединения до узла (потом запасной путь или 502)
+    pub connect_timeout: Duration,
     /// какие настройки заданы явно (профиль их не трогает)
     set: u32,
 }
@@ -387,6 +390,7 @@ impl Default for Config {
             fallback: None,
             allow_case: false,
             dead_ttl: Duration::from_secs(600),
+            connect_timeout: Duration::from_secs(10),
             set: 0,
         }
     }
@@ -409,6 +413,10 @@ impl Config {
                 }
                 if self.set & P_BUDGET == 0 {
                     self.budget = Duration::from_millis(if fast { 2000 } else { 4000 });
+                }
+                // узел, на котором SYN молча теряется (блокировка по IP), не должен держать клиента 10 секунд
+                if fast && self.set & P_CONNECT == 0 {
+                    self.connect_timeout = Duration::from_secs(4);
                 }
             }
             return;
@@ -480,6 +488,11 @@ pub fn apply_flag(
         "--mark" => cfg.mark = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?,
         "--fallback" => cfg.fallback = Some(val(flag)?),
         "--allow-case" => cfg.allow_case = true,
+        "--connect-ms" => {
+            let n: u64 = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?;
+            cfg.connect_timeout = Duration::from_millis(n);
+            cfg.set |= P_CONNECT;
+        }
         "--dead-ttl-s" => {
             let n: u64 = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?;
             cfg.dead_ttl = Duration::from_secs(n);
@@ -501,12 +514,20 @@ struct KeyState {
     fails: u32,
 }
 
+/// Почему IP помечен глухим: TCP не устанавливается (connect не проходит) или TCP есть, а рукопожатие
+/// не проходит ни с одной стратегией.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dead {
+    Tcp,
+    Hello,
+}
+
 struct Shared {
     cfg: Config,
     fixed: Option<usize>,
     state: Mutex<HashMap<String, KeyState>>,
     /// IP, для которых недавно не сработала ни одна стратегия (до какого момента помним)
-    dead: Mutex<HashMap<IpAddr, Instant>>,
+    dead: Mutex<HashMap<IpAddr, (Instant, Dead)>>,
     resolver: Resolver,
 }
 
@@ -561,32 +582,36 @@ impl Shared {
         Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(HashMap::new()), resolver })
     }
 
-    /// Помним ли мы, что до этого IP обход не работает.
-    fn is_dead(&self, ip: IpAddr) -> bool {
+    /// Помним ли мы, что до этого IP обход не работает, и почему.
+    fn dead_kind(&self, ip: IpAddr) -> Option<Dead> {
         if self.cfg.dead_ttl.is_zero() {
-            return false;
+            return None;
         }
         let mut d = self.dead.lock().unwrap();
         match d.get(&ip) {
-            Some(until) if *until > Instant::now() => true,
+            Some((until, kind)) if *until > Instant::now() => Some(*kind),
             Some(_) => {
                 d.remove(&ip);
-                false
+                None
             }
-            None => false,
+            None => None,
         }
     }
 
-    fn mark_dead(&self, ip: IpAddr) {
+    fn is_dead(&self, ip: IpAddr) -> bool {
+        self.dead_kind(ip).is_some()
+    }
+
+    fn mark_dead(&self, ip: IpAddr, kind: Dead) {
         if self.cfg.dead_ttl.is_zero() {
             return;
         }
         let now = Instant::now();
         let mut d = self.dead.lock().unwrap();
         if d.len() >= 1024 {
-            d.retain(|_, until| *until > now); // не даём таблице расти бесконечно
+            d.retain(|_, (until, _)| *until > now); // не даём таблице расти бесконечно
         }
-        d.insert(ip, now + self.cfg.dead_ttl);
+        d.insert(ip, (now + self.cfg.dead_ttl, kind));
     }
 
     fn log(&self, f: impl FnOnce() -> String) {
@@ -755,6 +780,23 @@ pub(crate) async fn socks5_connect(proxy: &str, host: &str, port: u16) -> io::Re
         Ok(r) => r,
         Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, "SOCKS5: прокси не ответил")),
     }
+}
+
+/// Запасной путь до ClientHello: TCP до узла не установился (блокировка по IP) или узел уже помечен глухим.
+/// Подключаемся к запасному прокси, отвечаем клиенту «200» и дальше прокладка: ClientHello, который клиент
+/// пришлёт следом, уйдёт в туннель как есть. Err — запасной путь недоступен, клиенту ещё ничего не отправлено.
+async fn tunnel_pass(
+    client: &mut TcpStream,
+    proxy: &str,
+    host: &str,
+    port: u16,
+    on_ready: impl FnOnce(),
+) -> io::Result<()> {
+    let mut up = socks5_connect(proxy, host, port).await?;
+    on_ready();
+    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    let _ = copy_bidirectional(client, &mut up).await;
+    Ok(())
 }
 
 /// Отдаёт соединение запасному пути: ClientHello уходит как есть (дробить незачем, он идёт в туннель),
@@ -949,10 +991,33 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
     };
     sh.log(|| format!("[dns] {host} → {}", ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
     let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
-    let upstream = match connect_any(&addrs, CONNECT_STAGGER, Duration::from_secs(10), sh.cfg.keepalive).await {
+    // все адреса недавно оказались недоступными: не тратим время на connect, сразу запасной путь
+    if let Some(proxy) = &sh.cfg.fallback {
+        // только для тех, до кого не устанавливается TCP: если TCP есть, а глух только обход, запасной путь
+        // выберем после ClientHello (там известно имя из SNI, и туннель сам разрешит его)
+        if addrs.iter().all(|a| sh.dead_kind(a.ip()) == Some(Dead::Tcp)) {
+            let ready = || sh.log(|| format!("[fallback] {host}:{port} через {proxy}: TCP до адреса не проходил, не пробуем снова"));
+            match tunnel_pass(&mut client, proxy, &host, port, ready).await {
+                Ok(()) => return Ok(()),
+                Err(e) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e}; пробую напрямую")),
+            }
+        }
+    }
+    let upstream = match connect_any(&addrs, CONNECT_STAGGER, sh.cfg.connect_timeout, sh.cfg.keepalive).await {
         Ok(u) => u,
         Err(e) => {
             sh.log(|| format!("[connect] {host}:{port}: {e}"));
+            // TCP до узла не установился (SYN теряется, нет маршрута): обходом такое не лечится, нужен туннель
+            if let Some(proxy) = &sh.cfg.fallback {
+                for a in &addrs {
+                    sh.mark_dead(a.ip(), Dead::Tcp);
+                }
+                let ready = || sh.log(|| format!("[fallback] {host}:{port} через {proxy}: прямое соединение не установилось"));
+                match tunnel_pass(&mut client, proxy, &host, port, ready).await {
+                    Ok(()) => return Ok(()),
+                    Err(e2) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e2}")),
+                }
+            }
             client
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n")
                 .await?;
@@ -1044,7 +1109,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
         None => {
             sh.log(|| format!("[giveup] {host}:{port}: ни одна из {total} стратегий не сработала"));
             if let Some(proxy) = &fb {
-                sh.mark_dead(addr.ip());
+                sh.mark_dead(addr.ip(), Dead::Hello);
                 let ready = || sh.log(|| format!("[fallback] {host}:{port} ({}) через {proxy}", addr.ip()));
                 if let Err(e) = via_fallback(&mut client, proxy, &host, port, &first, ready).await {
                     sh.log(|| format!("[fallback-fail] {host}:{port}: {e}"));
@@ -1344,7 +1409,7 @@ mod tests {
         cfg.dead_ttl = Duration::from_millis(60);
         let sh = Shared::new(cfg).unwrap();
         assert!(!sh.is_dead(ip));
-        sh.mark_dead(ip);
+        sh.mark_dead(ip, Dead::Hello);
         assert!(sh.is_dead(ip));
         assert!(!sh.is_dead("203.0.113.8".parse().unwrap()));
         std::thread::sleep(Duration::from_millis(90));
@@ -1353,7 +1418,7 @@ mod tests {
         let mut cfg = Config::default();
         cfg.dead_ttl = Duration::ZERO;
         let sh = Shared::new(cfg).unwrap();
-        sh.mark_dead(ip);
+        sh.mark_dead(ip, Dead::Hello);
         assert!(!sh.is_dead(ip));
     }
 
@@ -1566,7 +1631,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
         let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
-        sh.mark_dead(good_addr.ip());
+        sh.mark_dead(good_addr.ip(), Dead::Hello);
         tokio::spawn(serve(listener, sh));
         let (_c, _t, r) = connect_via_proxy(proxy, good_addr, "a.blocked.example").await;
         assert_eq!(r[0], 0x16);
@@ -1604,6 +1669,113 @@ mod tests {
         let o = sh.order("googlevideo.com");
         assert_eq!(STRATEGIES[o[0]].name, "tlsrec-sni-mid", "порядок начинается с первой обычной стратегии");
         assert_eq!(sh.state.lock().unwrap().get("www.youtube.com").and_then(|s| s.winner), Some(0));
+    }
+
+    /// Закрытый порт: connect сразу получает отказ (как узел, до которого TCP не устанавливается).
+    async fn closed_port() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        drop(l);
+        a
+    }
+
+    #[tokio::test]
+    async fn failed_tcp_connect_goes_to_fallback_and_is_remembered() {
+        let dead = closed_port().await;
+        let (socks, seen) = mock_socks(true).await;
+        let args = flags(&[
+            "--listen", "127.0.0.1:0", "--hosts", "blocked.example", "--ports", &dead.port().to_string(),
+            "--sni", "--fallback", &socks.to_string(), "--dead-ttl-s", "60",
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh.clone()));
+
+        // CONNECT к недоступному IP: вместо 502 клиент получает 200, ClientHello уходит в туннель
+        let (_c1, _t1, r1) = connect_via_proxy(proxy, dead, "x.blocked.example").await;
+        assert_eq!(r1[0], 0x16);
+        assert!(sh.is_dead(dead.ip()));
+        {
+            let v = seen.lock().unwrap();
+            assert_eq!(v.len(), 1);
+            assert_eq!((v[0].0.as_str(), v[0].1), ("127.0.0.1", dead.port()), "для голого IP в запасной путь уходит IP");
+            assert_eq!(v[0].2, hello("x.blocked.example"));
+        }
+        // повторное соединение: connect вообще не пробуется
+        let (_c2, t2, r2) = connect_via_proxy(proxy, dead, "y.blocked.example").await;
+        assert_eq!(r2[0], 0x16);
+        assert!(t2 < Duration::from_millis(150), "{t2:?}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_tcp_connect_uses_the_name_for_hostname_connect() {
+        let dead = closed_port().await;
+        let (socks, seen) = mock_socks(true).await;
+        let args = flags(&[
+            "--listen", "127.0.0.1:0", "--hosts", "localhost", "--ports", &dead.port().to_string(),
+            "--sni", "--fallback", &socks.to_string(),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh));
+        let mut c = TcpStream::connect(proxy).await.unwrap();
+        c.write_all(format!("CONNECT localhost:{} HTTP/1.1\r\n\r\n", dead.port()).as_bytes()).await.unwrap();
+        let head = read_head(&mut c).await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        c.write_all(&hello("localhost")).await.unwrap();
+        let mut r = [0u8; 6];
+        timeout(Duration::from_secs(5), c.read_exact(&mut r)).await.expect("нет ответа").unwrap();
+        assert_eq!(r[0], 0x16);
+        let v = seen.lock().unwrap();
+        assert_eq!((v[0].0.as_str(), v[0].1), ("localhost", dead.port()), "при CONNECT по имени в запасной путь уходит имя");
+    }
+
+    #[tokio::test]
+    async fn failed_tcp_connect_without_fallback_is_still_502() {
+        let dead = closed_port().await;
+        let args = flags(&["--listen", "127.0.0.1:0", "--hosts", "blocked.example", "--ports", &dead.port().to_string(), "--sni"]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh));
+        let mut c = TcpStream::connect(proxy).await.unwrap();
+        c.write_all(format!("CONNECT {dead} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        let head = read_head(&mut c).await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn failed_tcp_connect_with_broken_fallback_is_502() {
+        let dead = closed_port().await;
+        let broken = closed_port().await;
+        let args = flags(&[
+            "--listen", "127.0.0.1:0", "--hosts", "blocked.example", "--ports", &dead.port().to_string(),
+            "--sni", "--fallback", &broken.to_string(),
+        ]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh));
+        let mut c = TcpStream::connect(proxy).await.unwrap();
+        c.write_all(format!("CONNECT {dead} HTTP/1.1\r\n\r\n").as_bytes()).await.unwrap();
+        let head = read_head(&mut c).await.unwrap();
+        assert!(head.starts_with("HTTP/1.1 502"), "{head}");
+    }
+
+    #[test]
+    fn router_profile_shortens_connect_timeout_only_with_fallback() {
+        let mut c = cfg_from(&flags(&["--sni", "--fallback", "127.0.0.1:1"]));
+        c.finalize();
+        assert_eq!(c.connect_timeout, Duration::from_secs(4));
+        let mut c = cfg_from(&flags(&["--sni", "--fallback", "127.0.0.1:1", "--connect-ms", "7000"]));
+        c.finalize();
+        assert_eq!(c.connect_timeout, Duration::from_millis(7000));
+        let mut c = cfg_from(&flags(&["--sni"]));
+        c.finalize();
+        assert_eq!(c.connect_timeout, Duration::from_secs(10));
     }
 
     #[test]
