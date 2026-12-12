@@ -34,7 +34,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
@@ -361,6 +361,10 @@ pub struct Config {
     pub allow_case: bool,
     /// сколько помнить, что у IP не работает ни одна стратегия
     pub dead_ttl: Duration,
+    /// верхняя граница срока метки при повторных неудачах (срок растёт вдвое с каждой неудачей подряд)
+    pub dead_max: Duration,
+    /// где хранить «глухие» узлы между перезапусками
+    pub dead_file: Option<PathBuf>,
     /// сколько ждать установки TCP-соединения до узла (потом запасной путь или 502)
     pub connect_timeout: Duration,
     /// какие настройки заданы явно (профиль их не трогает)
@@ -390,6 +394,8 @@ impl Default for Config {
             fallback: None,
             allow_case: false,
             dead_ttl: Duration::from_secs(600),
+            dead_max: Duration::from_secs(21600),
+            dead_file: None,
             connect_timeout: Duration::from_secs(10),
             set: 0,
         }
@@ -498,6 +504,11 @@ pub fn apply_flag(
             cfg.dead_ttl = Duration::from_secs(n);
             cfg.set |= P_DEAD;
         }
+        "--dead-max-s" => {
+            let n: u64 = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?;
+            cfg.dead_max = Duration::from_secs(n);
+        }
+        "--dead-file" => cfg.dead_file = Some(PathBuf::from(val(flag)?)),
         "--strategy" => cfg.strategy = Some(val(flag)?),
         "--state" => cfg.state_file = Some(PathBuf::from(val(flag)?)),
         "-v" => cfg.verbose = true,
@@ -522,12 +533,71 @@ enum Dead {
     Hello,
 }
 
+/// Запись о «глухом» IP: до какого момента помним и сколько неудач подряд (от этого растёт срок).
+#[derive(Clone, Copy, Debug)]
+struct DeadEntry {
+    until: Instant,
+    kind: Dead,
+    streak: u32,
+}
+
+fn dead_kind_str(k: Dead) -> &'static str {
+    match k {
+        Dead::Tcp => "tcp",
+        Dead::Hello => "hello",
+    }
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// Читает «глухие» узлы из файла: устаревшие (старше верхней границы) отбрасываются, дальние сроки обрезаются.
+fn load_dead(cfg: &Config) -> HashMap<IpAddr, DeadEntry> {
+    let mut map = HashMap::new();
+    let Some(p) = &cfg.dead_file else { return map };
+    if cfg.dead_ttl.is_zero() {
+        return map;
+    }
+    let Ok(txt) = std::fs::read_to_string(p) else { return map };
+    let cap = cfg.dead_max.max(cfg.dead_ttl);
+    let (now_i, now_u) = (Instant::now(), unix_now());
+    for line in txt.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(ip), Some(kind), Some(streak), Some(until_u)) = (it.next(), it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let Ok(ip) = ip.parse::<IpAddr>() else { continue };
+        let kind = match kind {
+            "tcp" => Dead::Tcp,
+            "hello" => Dead::Hello,
+            _ => continue,
+        };
+        let (Ok(streak), Ok(until_u)) = (streak.parse::<u32>(), until_u.parse::<u64>()) else { continue };
+        let until = if until_u > now_u {
+            // часы роутера могли сбиться (нет RTC до синхронизации): дальше верхней границы не верим
+            now_i + Duration::from_secs((until_u - now_u).min(cap.as_secs()))
+        } else {
+            let age = now_u - until_u;
+            if age >= cap.as_secs() {
+                continue;
+            }
+            match now_i.checked_sub(Duration::from_secs(age)) {
+                Some(i) => i,
+                None => continue,
+            }
+        };
+        map.insert(ip, DeadEntry { until, kind, streak });
+    }
+    map
+}
+
 struct Shared {
     cfg: Config,
     fixed: Option<usize>,
     state: Mutex<HashMap<String, KeyState>>,
     /// IP, для которых недавно не сработала ни одна стратегия (до какого момента помним)
-    dead: Mutex<HashMap<IpAddr, (Instant, Dead)>>,
+    dead: Mutex<HashMap<IpAddr, DeadEntry>>,
     resolver: Resolver,
 }
 
@@ -579,22 +649,28 @@ impl Shared {
             }
         }
         let resolver = Resolver::new(servers, cfg.ipv4_only);
-        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(HashMap::new()), resolver })
+        let dead = load_dead(&cfg);
+        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(dead), resolver })
+    }
+
+    /// Верхняя граница срока метки.
+    fn dead_cap(&self) -> Duration {
+        self.cfg.dead_max.max(self.cfg.dead_ttl)
     }
 
     /// Помним ли мы, что до этого IP обход не работает, и почему.
     fn dead_kind(&self, ip: IpAddr) -> Option<Dead> {
+        self.dead_kind_at(ip, Instant::now())
+    }
+
+    fn dead_kind_at(&self, ip: IpAddr, now: Instant) -> Option<Dead> {
         if self.cfg.dead_ttl.is_zero() {
             return None;
         }
-        let mut d = self.dead.lock().unwrap();
+        let d = self.dead.lock().unwrap();
         match d.get(&ip) {
-            Some((until, kind)) if *until > Instant::now() => Some(*kind),
-            Some(_) => {
-                d.remove(&ip);
-                None
-            }
-            None => None,
+            Some(e) if e.until > now => Some(e.kind),
+            _ => None,
         }
     }
 
@@ -603,15 +679,94 @@ impl Shared {
     }
 
     fn mark_dead(&self, ip: IpAddr, kind: Dead) {
+        self.mark_dead_at(ip, kind, Instant::now());
+    }
+
+    /// Помечает IP глухим. Срок растёт вдвое с каждой неудачей, случившейся уже ПОСЛЕ истечения прежнего
+    /// срока (параллельные соединения, дошедшие до того же вывода в пределах срока, серию не удлиняют);
+    /// серия забывается, если неудач не было дольше верхней границы. Возвращает (срок, номер в серии).
+    fn mark_dead_at(&self, ip: IpAddr, kind: Dead, now: Instant) -> Option<(Duration, u32)> {
+        if self.cfg.dead_ttl.is_zero() {
+            return None;
+        }
+        let cap = self.dead_cap();
+        let applied = {
+            let mut d = self.dead.lock().unwrap();
+            if d.len() >= 1024 {
+                d.retain(|_, e| e.until + cap > now); // не даём таблице расти бесконечно
+            }
+            let streak = match d.get(&ip) {
+                Some(e) if e.until > now => return None,
+                Some(e) if e.until + cap > now => e.streak.saturating_add(1),
+                _ => 1,
+            };
+            let mult = 1u32 << (streak - 1).min(20);
+            let ttl = self.cfg.dead_ttl.checked_mul(mult).unwrap_or(cap).min(cap);
+            d.insert(ip, DeadEntry { until: now + ttl, kind, streak });
+            (ttl, streak)
+        };
+        self.log(|| format!("[dead] {ip} ({}) на {} с, неудач подряд: {}", dead_kind_str(kind), applied.0.as_secs(), applied.1));
+        self.save_dead();
+        Some(applied)
+    }
+
+    /// IP снова работает с обходом: забываем серию неудач.
+    fn forgive(&self, ip: IpAddr) {
         if self.cfg.dead_ttl.is_zero() {
             return;
         }
-        let now = Instant::now();
-        let mut d = self.dead.lock().unwrap();
-        if d.len() >= 1024 {
-            d.retain(|_, (until, _)| *until > now); // не даём таблице расти бесконечно
+        let had = self.dead.lock().unwrap().remove(&ip).is_some();
+        if had {
+            self.save_dead();
         }
-        d.insert(ip, (now + self.cfg.dead_ttl, kind));
+    }
+
+    /// TCP до IP снова устанавливается: забываем серию «TCP не проходит» (метку «рукопожатие» не трогаем).
+    fn forgive_tcp(&self, ip: IpAddr) {
+        if self.cfg.dead_ttl.is_zero() {
+            return;
+        }
+        let removed = {
+            let mut d = self.dead.lock().unwrap();
+            match d.get(&ip) {
+                Some(e) if e.kind == Dead::Tcp => {
+                    d.remove(&ip);
+                    true
+                }
+                _ => false,
+            }
+        };
+        if removed {
+            self.save_dead();
+        }
+    }
+
+    fn save_dead(&self) {
+        let Some(p) = &self.cfg.dead_file else { return };
+        let cap = self.dead_cap();
+        let (now_i, now_u) = (Instant::now(), unix_now());
+        let mut lines: Vec<String> = {
+            let d = self.dead.lock().unwrap();
+            d.iter()
+                .filter(|(_, e)| e.until + cap > now_i)
+                .map(|(ip, e)| {
+                    let until_u = if e.until > now_i {
+                        now_u + (e.until - now_i).as_secs()
+                    } else {
+                        now_u.saturating_sub((now_i - e.until).as_secs())
+                    };
+                    format!("{ip} {} {} {until_u}", dead_kind_str(e.kind), e.streak)
+                })
+                .collect()
+        };
+        lines.sort();
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = p.with_extension("tmp");
+        if std::fs::write(&tmp, lines.join("\n") + "\n").is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        }
     }
 
     fn log(&self, f: impl FnOnce() -> String) {
@@ -1025,6 +1180,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
         }
     };
     let addr = upstream.peer_addr()?;
+    sh.forgive_tcp(addr.ip());
     client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await?;
@@ -1103,6 +1259,9 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
     let total = order.len();
     match race(&sh, &key, &host, port, first.clone(), &order, ordered, Some(upstream)).await {
         Some(mut w) => {
+            if let Ok(pa) = w.up.peer_addr() {
+                sh.forgive(pa.ip());
+            }
             client.write_all(&w.reply).await?;
             let _ = copy_bidirectional(&mut client, &mut w.up).await;
         }
@@ -1580,6 +1739,96 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(with_data(&counts), before, "на глухой узел не должно уходить ни одной пробы");
+    }
+
+    fn dead_cfg(ttl: u64, max: u64) -> Config {
+        let mut cfg = Config::default();
+        cfg.dead_ttl = Duration::from_secs(ttl);
+        cfg.dead_max = Duration::from_secs(max);
+        cfg
+    }
+
+    #[test]
+    fn dead_ttl_grows_after_repeated_failures_and_is_capped() {
+        let sh = Shared::new(dead_cfg(600, 3600)).unwrap();
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let t0 = Instant::now();
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, t0), Some((Duration::from_secs(600), 1)));
+        // параллельное соединение дошло до того же вывода в пределах срока: серию не удлиняем
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, t0 + Duration::from_secs(5)), None);
+        assert!(sh.dead_kind_at(ip, t0 + Duration::from_secs(599)).is_some());
+        assert!(sh.dead_kind_at(ip, t0 + Duration::from_secs(601)).is_none());
+        // неудача после истечения срока: срок вдвое больше
+        let t1 = t0 + Duration::from_secs(700);
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, t1), Some((Duration::from_secs(1200), 2)));
+        let t2 = t1 + Duration::from_secs(1300);
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, t2), Some((Duration::from_secs(2400), 3)));
+        // 4800 больше верхней границы 3600
+        let t3 = t2 + Duration::from_secs(2500);
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, t3), Some((Duration::from_secs(3600), 4)));
+        // давно ничего не было: серия забыта
+        let t4 = t3 + Duration::from_secs(3600 + 3601);
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, t4), Some((Duration::from_secs(600), 1)));
+    }
+
+    #[test]
+    fn success_forgets_the_failure_streak() {
+        let sh = Shared::new(dead_cfg(600, 3600)).unwrap();
+        let ip: IpAddr = "203.0.113.9".parse().unwrap();
+        let t0 = Instant::now();
+        sh.mark_dead_at(ip, Dead::Hello, t0);
+        let t1 = t0 + Duration::from_secs(700);
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, t1), Some((Duration::from_secs(1200), 2)));
+        sh.forgive(ip);
+        let t2 = t1 + Duration::from_secs(1300);
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, t2), Some((Duration::from_secs(600), 1)), "после удачи серия с нуля");
+        // TCP-успех снимает только метку «TCP не проходит»
+        let tcp: IpAddr = "203.0.113.10".parse().unwrap();
+        sh.mark_dead_at(tcp, Dead::Tcp, t2);
+        sh.mark_dead_at(ip, Dead::Hello, t2 + Duration::from_secs(1));
+        sh.forgive_tcp(tcp);
+        sh.forgive_tcp(ip);
+        assert!(sh.dead_kind_at(tcp, t2 + Duration::from_secs(2)).is_none(), "метка «TCP не проходит» снята");
+        assert!(sh.dead_kind_at(ip, t2 + Duration::from_secs(2)).is_some(), "метку «рукопожатие» TCP-успех не снимает");
+    }
+
+    #[test]
+    fn disabled_dead_memory_stays_disabled() {
+        let sh = Shared::new(dead_cfg(0, 3600)).unwrap();
+        let ip: IpAddr = "203.0.113.11".parse().unwrap();
+        assert_eq!(sh.mark_dead_at(ip, Dead::Hello, Instant::now()), None);
+        assert!(!sh.is_dead(ip));
+    }
+
+    #[test]
+    fn dead_memory_survives_restart_and_drops_stale_entries() {
+        let path = std::env::temp_dir().join(format!("ytdpi-dead-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut cfg = dead_cfg(600, 3600);
+        cfg.dead_file = Some(path.clone());
+        let sh = Shared::new(cfg.clone()).unwrap();
+        let ip: IpAddr = "37.79.210.16".parse().unwrap();
+        let now = Instant::now();
+        sh.mark_dead_at(ip, Dead::Hello, now);
+        sh.mark_dead_at(ip, Dead::Hello, now + Duration::from_secs(700)); // вторая подряд: 1200 с
+        // «перезапуск»: новое состояние из файла
+        let sh2 = Shared::new(cfg.clone()).unwrap();
+        assert_eq!(sh2.dead.lock().unwrap().get(&ip).map(|e| e.streak), Some(2), "серия не теряется");
+        assert!(sh2.dead_kind(ip).is_some(), "метка действует и после перезапуска");
+        // устаревшая запись (старше верхней границы) и «из будущего» с битыми часами
+        let u = unix_now();
+        std::fs::write(
+            &path,
+            format!("203.0.113.1 hello 3 {}\n203.0.113.2 tcp 1 {}\nмусор\n203.0.113.3 hello 1 {}\n", u - 3700, u - 60, u + 10_000_000),
+        )
+        .unwrap();
+        let sh3 = Shared::new(cfg).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let d = sh3.dead.lock().unwrap();
+        assert!(!d.contains_key(&"203.0.113.1".parse::<IpAddr>().unwrap()), "устаревшее отброшено");
+        assert!(d.contains_key(&"203.0.113.2".parse::<IpAddr>().unwrap()), "в пределах границы серия помнится");
+        let far = d.get(&"203.0.113.3".parse::<IpAddr>().unwrap()).unwrap();
+        assert!(far.until <= Instant::now() + Duration::from_secs(3601), "срок из будущего обрезан верхней границей");
     }
 
     #[tokio::test]

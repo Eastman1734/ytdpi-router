@@ -11,6 +11,7 @@ BIN=${BIN:-$PREFIX/usr/bin/ytdpi}
 CONF=${CONF:-$PREFIX/etc/ytdpi/ytdpi.conf}
 PIDFILE=${PIDFILE:-$PREFIX/var/run/ytdpi.pid}
 STATE=${STATE:-$PREFIX/etc/ytdpi/state.txt}
+DEADFILE=${DEADFILE:-$PREFIX/etc/ytdpi/dead.txt}
 LOGFILE=${LOGFILE:-$PREFIX/var/log/ytdpi.log}
 
 LISTEN="127.0.0.1:18080"
@@ -40,7 +41,8 @@ is_running() {
   pid=$(cat "$PIDFILE" 2>/dev/null)
   case "$pid" in '' | *[!0-9]*) return 1 ;; esac
   [ -r "/proc/$pid/cmdline" ] || return 1
-  [ "$(tr '\0' '\n' < "/proc/$pid/cmdline" | head -n 1)" = "$BIN" ]
+  # процесс мог завершиться между проверкой и чтением: тихо считаем, что не запущен
+  [ "$({ tr '\0' '\n' < "/proc/$pid/cmdline"; } 2>/dev/null | head -n 1)" = "$BIN" ]
 }
 
 start() {
@@ -49,7 +51,7 @@ start() {
   mkdir -p "$(dirname "$PIDFILE")" "$(dirname "$STATE")"
 
   H=$(hosts)
-  args="--listen $LISTEN --sni --state $STATE"
+  args="--listen $LISTEN --sni --state $STATE --dead-file $DEADFILE"
   [ -n "$H" ] && args="$args --add-hosts $H"
   [ "$MARK" != "0" ] && args="$args --mark $MARK"
   [ -n "$FALLBACK" ] && args="$args --fallback $FALLBACK"
