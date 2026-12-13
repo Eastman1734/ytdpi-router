@@ -14,10 +14,10 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y shellcheck jq curl
       - name: Синтаксис и shellcheck
         run: |
-          for f in install.sh scripts/make-release.sh router/etc/init.d/S52ytdpi router/etc/init.d/ytdpi.openwrt router/share/ytdpi/*.sh tests/*.sh; do
+          for f in install.sh install-keenetic.sh install-openwrt.sh scripts/make-release.sh router/etc/init.d/S52ytdpi router/etc/init.d/ytdpi.openwrt router/share/ytdpi/*.sh tests/*.sh; do
             sh -n "$f"
           done
-          shellcheck -s sh -S warning install.sh scripts/make-release.sh router/etc/init.d/S52ytdpi router/etc/init.d/ytdpi.openwrt router/share/ytdpi/*.sh
+          shellcheck -s sh -S warning install.sh install-keenetic.sh install-openwrt.sh scripts/make-release.sh router/etc/init.d/S52ytdpi router/etc/init.d/ytdpi.openwrt router/share/ytdpi/*.sh
       - name: Xray для проверки конфигов
         run: |
           curl -fsSL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip

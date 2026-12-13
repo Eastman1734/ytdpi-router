@@ -2,7 +2,9 @@
 
 ## 0.8.0
 **OpenWrt как дополнение к Xray** (ветка `openwrt`, до слияния в `main`).
-- Установщик сам определяет OpenWrt и ставит службу procd `/etc/init.d/ytdpi` (перезапуск при падении, лог в `logread`), файлы в `/usr/bin`,
+- Два установщика: `install-keenetic.sh` (Keenetic/Netcraze, Entware) и `install-openwrt.sh` (OpenWrt); оба тонкие обёртки над `install.sh`
+  (он по-прежнему работает и определяет платформу сам). Обёртка отказывается работать на чужой платформе.
+- Установщик для OpenWrt ставит службу procd `/etc/init.d/ytdpi` (перезапуск при падении, лог в `logread`), файлы в `/usr/bin`,
   `/usr/share/ytdpi`, `/etc/ytdpi`; состояние подбора и память о глухих узлах в `/tmp`.
 - `ytdpi-xray` работает без xkeen: проверка `xray run -test` (`-confdir` для папки с файлами, `-config` для одного `config.json`),
   перезапуск командой `XRAY_RESTART`; настраиваются папки, имена файлов и теги входов (`XRAY_DIRS`, `XRAY_*_FILE`, `XRAY_INBOUND_TAGS`).

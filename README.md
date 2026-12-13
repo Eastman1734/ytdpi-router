@@ -28,14 +28,18 @@ Xray сам решает, что в туннель, что напрямую.
 ## Установка
 **1. Поставить** (на роутере, в `exec sh`):
 
-    curl -fsSL https://raw.githubusercontent.com/Eastman1734/ytdpi-router/main/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/Eastman1734/ytdpi-router/main/install-keenetic.sh | sh
+
+Два установщика: **`install-keenetic.sh`** для Keenetic / Netcraze (Entware) и **`install-openwrt.sh`** для OpenWrt (см. раздел «OpenWrt»).
+Оба тонкие обёртки над общим `install.sh`; сам `install.sh` тоже работает (платформу определяет сам) и остаётся для совместимости.
 
 Установщик скачивает релиз, **сверяет SHA256**, ставит бинарник, init-скрипт и списки доменов и запускает сервис.
-Сразу выбрать профили: `... | sh -s -- --profiles "youtube meta x"`. Скрипт можно сначала прочитать:
-`curl -fsSL .../install.sh -o install.sh && less install.sh && sh install.sh`.
+Сразу выбрать профили: `... | sh -s -- --profiles "youtube meta x"`. Скрипты можно сначала прочитать:
+`curl -fsSL .../install-keenetic.sh -o install-keenetic.sh && less install-keenetic.sh && sh install-keenetic.sh`
+(обёртка скачает рядом `install.sh` той же ветки).
 
 Если GitHub с роутера недоступен, скачай `ytdpi-router-aarch64.tar.gz` на компьютере (страница Releases), скопируй на
-роутер, `tar -xzf ytdpi-router-aarch64.tar.gz && cd ytdpi-router-aarch64 && sh install.sh`. Параметры те же.
+роутер, `tar -xzf ytdpi-router-aarch64.tar.gz && cd ytdpi-router-aarch64 && sh install-keenetic.sh` (на OpenWrt `sh install-openwrt.sh`). Параметры те же.
 
 **2. Диагностика** (с самого роутера; его трафик Xray не трогает):
 
@@ -63,8 +67,8 @@ TCP → ytdpi) для доменов из списков, запасной вх�
 
 ## OpenWrt (с версии 0.8.0)
 
-Та же схема, что на Keenetic: ytdpi работает рядом с вашим Xray, которому остаётся перехват трафика и туннель. Установщик сам
-определяет OpenWrt (по `/etc/openwrt_release`) и ставит службу procd.
+Та же схема, что на Keenetic: ytdpi работает рядом с вашим Xray, которому остаётся перехват трафика и туннель. `install-openwrt.sh`
+проверяет, что это OpenWrt (по `/etc/openwrt_release`), и ставит службу procd.
 
 **Что нужно:** OpenWrt с работающим Xray (пакет `xray-core` или ваша сборка), которому перехваченный трафик приходит через redirect/tproxy-входы;
 процессор aarch64, armv7 или x86_64; `jq`, `curl` и `ca-bundle` (`opkg update && opkg install jq curl ca-bundle`).
@@ -74,9 +78,9 @@ TCP → ytdpi) для доменов из списков, запасной вх�
 
 **Установка:**
 
-    curl -fsSL https://raw.githubusercontent.com/Eastman1734/ytdpi-router/main/install.sh | sh
+    curl -fsSL https://raw.githubusercontent.com/Eastman1734/ytdpi-router/main/install-openwrt.sh | sh
 
-(до слияния ветки `openwrt` в `main` берите скрипт из ветки: замените `main` на `openwrt`). Раскладка файлов на OpenWrt:
+(пока ветка `openwrt` не слита в `main`, скачивайте из неё: `curl -fsSL https://raw.githubusercontent.com/Eastman1734/ytdpi-router/openwrt/install-openwrt.sh | REF=openwrt sh`). Раскладка файлов на OpenWrt:
 `/usr/bin/ytdpi`, служба `/etc/init.d/ytdpi` (`start`, `stop`, `restart`, `enable`, `disable`, `hosts`), настройки `/etc/ytdpi/ytdpi.conf`
 и `/etc/ytdpi/custom.txt`, списки в `/usr/share/ytdpi/`, лог в `logread -e ytdpi`. Состояние подбора стратегий и память о «глухих» узлах
 лежат в `/tmp` (ОЗУ), чтобы не изнашивать флеш; после перезагрузки роутера победившие стратегии находятся заново.

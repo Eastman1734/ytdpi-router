@@ -114,6 +114,31 @@ nocheck "общие файлы и ссылки удалены" sh -c "test -e '$
 check "настройки после удаления остались" test -f "$O/etc/ytdpi/ytdpi.conf"
 inst --uninstall --purge > /dev/null 2>&1; nocheck "--purge убрал и настройки" test -e "$O/etc/ytdpi"
 
+# ------------------------------------------------------------------ два установщика
+echo "== install-keenetic.sh и install-openwrt.sh (тонкие обёртки)"
+PK="$T/pk"; mkdir -p "$PK"; tar -xzf "$T/dist/ytdpi-router-aarch64.tar.gz" -C "$PK"; PK="$PK/ytdpi-router-aarch64"
+check "в архиве релиза есть оба установщика и install.sh" sh -c "test -x '$PK/install-keenetic.sh' && test -x '$PK/install-openwrt.sh' && test -x '$PK/install.sh'"
+wrap() { # ИМЯ ПАПКА [ПАРАМЕТРЫ]: офлайн-установка из распакованного архива в подставной корень
+  n=$1; r=$2; shift 2; rm -rf "$r"; mkdir -p "$r/etc/init.d" "$r/usr/bin" "$r/bin"
+  ARCH=aarch64 PREFIX="$r" sh "$PK/$n" --no-start "$@" > "$T/out.txt" 2>&1
+}
+wrap install-openwrt.sh "$T/w1"; rc=$?
+[ $rc -eq 0 ] && ok "install-openwrt.sh: установка из архива, код 0" || { bad "install-openwrt.sh: код $rc"; cat "$T/out.txt"; }
+check "install-openwrt.sh: раскладка OpenWrt (/etc/init.d/ytdpi, /usr/share/ytdpi)" sh -c "test -x '$T/w1/etc/init.d/ytdpi' && test -d '$T/w1/usr/share/ytdpi' && ! test -e '$T/w1/etc/init.d/S52ytdpi'"
+wrap install-keenetic.sh "$T/w2"; rc=$?
+[ $rc -eq 0 ] && ok "install-keenetic.sh: установка из архива, код 0" || { bad "install-keenetic.sh: код $rc"; cat "$T/out.txt"; }
+check "install-keenetic.sh: раскладка Entware (S52ytdpi, share/ytdpi, bin/ytdpi-xray)" sh -c "test -x '$T/w2/etc/init.d/S52ytdpi' && test -d '$T/w2/share/ytdpi' && test -L '$T/w2/bin/ytdpi-xray' && ! test -e '$T/w2/etc/init.d/ytdpi'"
+sh "$PK/install-openwrt.sh" --no-start > "$T/out.txt" 2>&1; rc=$?
+[ $rc -ne 0 ] && grep -q "это не OpenWrt" "$T/out.txt" && ok "install-openwrt.sh отказывается работать не на OpenWrt" || bad "install-openwrt.sh не на OpenWrt: код $rc"
+# запуск через curl | sh: обёртка читается из stdin, установщик скачивается (здесь из file://)
+rm -rf "$T/w3"; mkdir -p "$T/w3/etc/init.d" "$T/w3/usr/bin" "$T/evil"
+printf '#!/bin/sh\ntouch "%s/EVIL"\n' "$T" > "$T/evil/install.sh"
+(cd "$T/evil" && cat "$ROOT/install-openwrt.sh" | ARCH=aarch64 PREFIX="$T/w3" ENGINE_URL="file://$ROOT/install.sh" YTDPI_BASE_URL="file://$T/dist" sh -s -- --no-start --profiles "youtube meta") > "$T/out.txt" 2>&1; rc=$?
+[ $rc -eq 0 ] && ok "curl | sh: обёртка скачала установщик и поставила (код 0)" || { bad "curl | sh: код $rc"; cat "$T/out.txt"; }
+check "curl | sh: параметры дошли до установщика (PROFILES youtube meta)" grep -qx 'PROFILES="youtube meta"' "$T/w3/etc/ytdpi/ytdpi.conf"
+check "curl | sh: поставлена раскладка OpenWrt" test -x "$T/w3/etc/init.d/ytdpi"
+nocheck "curl | sh: install.sh из текущей папки НЕ выполнялся" test -e "$T/EVIL"
+
 # ------------------------------------------------------------------ ytdpi-xray: папка конфигов (confdir)
 echo "== ytdpi-xray на OpenWrt: папка с конфигами (xray run -test -confdir)"
 fresh_ow() { # ИМЯ
