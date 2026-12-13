@@ -13,7 +13,7 @@ mkdir -p "$D/bin" "$D/etc" "$D/share" "$OUT"
 cp "$BIN" "$D/bin/ytdpi"; chmod 755 "$D/bin/ytdpi"
 cp -r "$ROOT/router/etc/." "$D/etc/"
 cp -r "$ROOT/router/share/." "$D/share/"
-cp "$ROOT/install.sh" "$D/install.sh"; chmod 755 "$D/install.sh" "$D/etc/init.d/S52ytdpi" "$D/share/ytdpi/apply-xray.sh" "$D/share/ytdpi/discover.sh"
+cp "$ROOT/install.sh" "$D/install.sh"; chmod 755 "$D/install.sh" "$D/etc/init.d/S52ytdpi" "$D/etc/init.d/ytdpi.openwrt" "$D/share/ytdpi/apply-xray.sh" "$D/share/ytdpi/discover.sh"
 echo "$TAG" > "$D/VERSION"
 # владелец root: распаковка на роутере под root не должна тащить чужой uid
 tar --owner=0 --group=0 --numeric-owner -czf "$OUT/$NAME.tar.gz" -C "$STAGE" "$NAME"

@@ -17,7 +17,11 @@
 # не увидит (DIRECT-OK не доказывает, что сайт открывается). Один прогон ненадёжен: прогони дважды и бери то,
 # что совпало. Код 28 = таймаут (зависание); 52/56/35 могут значить, что сайт сам режет частые запросы.
 
-PREFIX=${PREFIX:-/opt}
+# Платформа: entware (PREFIX=/opt) или openwrt (корень /); явные PREFIX/PLATFORM главнее.
+if [ -z "${PLATFORM:-}" ]; then
+  if [ -z "${PREFIX+x}" ] && [ -r /etc/openwrt_release ]; then PLATFORM=openwrt; else PLATFORM=entware; fi
+fi
+if [ "$PLATFORM" = openwrt ]; then PREFIX=${PREFIX-}; INIT_NAME=ytdpi; else PREFIX=${PREFIX:-/opt}; INIT_NAME=S52ytdpi; fi
 PATH=/opt/sbin:/opt/bin:/opt/usr/sbin:/opt/usr/bin:/usr/sbin:/usr/bin:/sbin:/bin
 BIN=${BIN:-$PREFIX/usr/bin/ytdpi}
 TOP=${TOP:-60}
@@ -99,6 +103,6 @@ done
 if grep -q '^BYPASS ' "$TMP.res"; then
   echo
   echo "Добавь в $PREFIX/etc/ytdpi/custom.txt (сократи поддомены до нужного домена), затем:"
-  echo "  $PREFIX/etc/init.d/S52ytdpi restart && ytdpi-xray"
+  echo "  $PREFIX/etc/init.d/$INIT_NAME restart && ytdpi-xray"
   echo "Прогони тест ещё раз и добавляй только то, что снова вышло BYPASS."
 fi

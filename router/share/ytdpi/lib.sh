@@ -4,7 +4,11 @@
 # Формат строки в списках: "example.com" (сам домен и поддомены) или "full:host.example.com" (ровно хост).
 # Пустые строки и всё после # игнорируются. Допустимы только буквы, цифры, точка, дефис и подчёркивание.
 
-PREFIX=${PREFIX:-/opt}
+# Платформа: entware (PREFIX=/opt) или openwrt (корень /, общие файлы в /usr/share/ytdpi); явные PREFIX/PLATFORM главнее.
+if [ -z "${PLATFORM:-}" ]; then
+  if [ -z "${PREFIX+x}" ] && [ -r /etc/openwrt_release ]; then PLATFORM=openwrt; else PLATFORM=entware; fi
+fi
+if [ "$PLATFORM" = openwrt ]; then PREFIX=${PREFIX-}; YT_SHARE=${YT_SHARE:-$PREFIX/usr/share/ytdpi}; else PREFIX=${PREFIX:-/opt}; fi
 YT_SHARE=${YT_SHARE:-$PREFIX/share/ytdpi}
 YT_ETC=${YT_ETC:-$PREFIX/etc/ytdpi}
 PROFILES=${PROFILES:-youtube}

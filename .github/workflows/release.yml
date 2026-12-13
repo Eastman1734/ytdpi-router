@@ -1,5 +1,6 @@
 name: release
-# Релиз по тегу: git tag v0.6.0 && git push origin v0.6.0
+# Релиз по тегу: git tag v0.8.0 && git push origin v0.8.0
+# Пробный (пред-релиз): git tag v0.8.0-rc1 && git push origin v0.8.0-rc1 (суффикс после дефиса отбрасывается при сверке версии)
 on:
   push:
     tags: ['v*']
@@ -8,39 +9,75 @@ permissions:
   contents: write
 
 jobs:
-  release:
+  build:
+    name: сборка ${{ matrix.arch }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-unknown-linux-musl
+          - arch: armv7
+            target: armv7-unknown-linux-musleabihf
+          - arch: x86_64
+            target: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@v4
 
       - name: Версия тега совпадает с версией крейта
         run: |
           tag="${GITHUB_REF_NAME#v}"
+          tag="${tag%%-*}"
           crate=$(sed -n 's/^version = "\(.*\)"/\1/p' src/Cargo.toml | head -n 1)
           echo "тег: $tag, крейт: $crate"
           [ "$tag" = "$crate" ] || { echo "::error::версия в src/Cargo.toml ($crate) не совпадает с тегом ($tag)"; exit 1; }
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-unknown-linux-musl
+          targets: ${{ matrix.target }}
 
       - name: Тесты
+        if: matrix.arch == 'aarch64'
         working-directory: src
         run: cargo test --locked --lib --bin ytdpi
 
-      - name: Сборка aarch64 (статический бинарник, через cross)
+      - name: Сборка ${{ matrix.arch }} (статический бинарник, через cross)
         working-directory: src
         run: |
           cargo install cross --locked
-          cross build --release --locked --target aarch64-unknown-linux-musl --bin ytdpi
+          cross build --release --locked --target ${{ matrix.target }} --bin ytdpi
 
       - name: Упаковка
-        run: sh scripts/make-release.sh "${GITHUB_REF_NAME}" aarch64 src/target/aarch64-unknown-linux-musl/release/ytdpi dist
+        run: sh scripts/make-release.sh "${GITHUB_REF_NAME}" ${{ matrix.arch }} src/target/${{ matrix.target }}/release/ytdpi dist/${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ matrix.arch }}
+          path: dist/${{ matrix.arch }}/*.tar.gz
+
+  publish:
+    name: публикация релиза
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: pkg-*
+          path: dist
+          merge-multiple: true
+
+      - name: Контрольные суммы
+        working-directory: dist
+        run: |
+          sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS
+          cat SHA256SUMS
 
       - name: Публикация релиза
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/ytdpi-router-aarch64.tar.gz
+            dist/*.tar.gz
             dist/SHA256SUMS
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

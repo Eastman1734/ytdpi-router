@@ -1,0 +1,70 @@
+#!/bin/sh /etc/rc.common
+# ytdpi на OpenWrt (служба procd): обход DPI для выбранных сайтов (YouTube и другие).
+# Слушает 127.0.0.1:18080 как HTTP CONNECT-прокси; в него Xray направляет трафик нужных доменов (ytdpi-xray).
+# Домены берутся из профилей (PROFILES в /etc/ytdpi/ytdpi.conf) и custom.txt, см. /usr/share/ytdpi/lists/.
+# Команды: start | stop | restart | enable | disable | hosts. Лог в logread: logread -e ytdpi (LOG=1 в конфиге включает подробный).
+# shellcheck disable=SC2034
+START=94
+STOP=10
+USE_PROCD=1
+EXTRA_COMMANDS="hosts"
+EXTRA_HELP="	hosts	показать домены, с которыми работает ytdpi"
+
+NAME=ytdpi
+PLATFORM=openwrt
+PREFIX=""
+BIN=${BIN:-/usr/bin/ytdpi}
+CONF=${CONF:-/etc/ytdpi/ytdpi.conf}
+YT_SHARE=${YT_SHARE:-/usr/share/ytdpi}
+YT_ETC=${YT_ETC:-/etc/ytdpi}
+
+load_conf() {
+	LISTEN="127.0.0.1:18080"
+	MARK=255
+	PROFILES="youtube"
+	EXTRA_HOSTS=""
+	FALLBACK="127.0.0.1:18081"
+	EXTRA_ARGS=""
+	LOG=0
+	# состояние в ОЗУ: флеш не изнашиваем; после перезагрузки победившие стратегии находятся заново
+	STATE=/tmp/ytdpi-state.txt
+	DEADFILE=/tmp/ytdpi-dead.txt
+	# shellcheck source=/dev/null
+	[ -f "$CONF" ] && . "$CONF"
+	# shellcheck source=/dev/null
+	[ -f "$YT_SHARE/lib.sh" ] && . "$YT_SHARE/lib.sh"
+}
+
+# домены: профили + custom.txt (+ устаревший EXTRA_HOSTS)
+collect_hosts() {
+	h=""
+	command -v yt_hosts_csv > /dev/null 2>&1 && h=$(yt_hosts_csv)
+	if [ -n "$EXTRA_HOSTS" ]; then
+		if [ -n "$h" ]; then h="$h,$EXTRA_HOSTS"; else h="$EXTRA_HOSTS"; fi
+	fi
+	echo "$h"
+}
+
+hosts() {
+	load_conf
+	collect_hosts | tr ',' '\n'
+}
+
+start_service() {
+	[ -x "$BIN" ] || { echo "$NAME: нет исполняемого файла $BIN" >&2; return 1; }
+	load_conf
+	H=$(collect_hosts)
+
+	procd_open_instance
+	procd_set_param command "$BIN" --listen "$LISTEN" --sni --state "$STATE" --dead-file "$DEADFILE"
+	[ -n "$H" ] && procd_append_param command --add-hosts "$H"
+	[ "$MARK" != "0" ] && procd_append_param command --mark "$MARK"
+	[ -n "$FALLBACK" ] && procd_append_param command --fallback "$FALLBACK"
+	[ "$LOG" = "1" ] && procd_append_param command -v
+	# shellcheck disable=SC2086
+	[ -n "$EXTRA_ARGS" ] && procd_append_param command $EXTRA_ARGS
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}

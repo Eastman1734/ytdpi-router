@@ -1,0 +1,18 @@
+{
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {"tag": "tproxy-in", "port": 12345, "protocol": "dokodemo-door", "settings": {"network": "tcp,udp", "followRedirect": true}, "streamSettings": {"sockopt": {"tproxy": "tproxy"}}}
+  ],
+  "outbounds": [
+    {"tag": "proxy", "protocol": "vless", "settings": {"vnext": [{"address": "example.com", "port": 443, "users": [{"id": "00000000-0000-4000-8000-000000000000", "encryption": "none"}]}]}, "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "example.com"}}},
+    {"tag": "direct", "protocol": "freedom"},
+    {"tag": "block", "protocol": "blackhole"}
+  ],
+  "routing": {
+    "domainStrategy": "IPIfNonMatch",
+    "rules": [
+      {"type": "field", "inboundTag": ["tproxy-in"], "outboundTag": "direct", "domain": ["domain:example.ru"]},
+      {"type": "field", "inboundTag": ["tproxy-in"], "outboundTag": "proxy", "network": "tcp,udp"}
+    ]
+  }
+}

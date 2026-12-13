@@ -76,8 +76,8 @@ PREFIX="$O" ARCH=aarch64 YTDPI_BASE_URL="file://$T/dist.bad" sh "$ROOT/install.s
 [ $rc -ne 0 ] && grep -q "контрольная сумма" "$T/out.txt" && ok "подменённый архив отвергнут по контрольной сумме" || bad "подменённый архив принят"
 check "установленный бинарник не тронут" cmp "$T/bin.before" "$O/usr/bin/ytdpi"
 newprefix
-ARCH=armv7l PREFIX="$O" sh "$ROOT/install.sh" > "$T/out.txt" 2>&1; rc=$?
-[ $rc -ne 0 ] && grep -q "готового бинарника нет" "$T/out.txt" && ok "неподдерживаемая архитектура: понятная ошибка" || bad "armv7l не отклонён"
+ARCH=mips PREFIX="$O" sh "$ROOT/install.sh" > "$T/out.txt" 2>&1; rc=$?
+[ $rc -ne 0 ] && grep -q "готового бинарника нет" "$T/out.txt" && ok "неподдерживаемая архитектура: понятная ошибка" || bad "mips не отклонён"
 PREFIX="$T/empty" ARCH=aarch64 sh "$ROOT/install.sh" > "$T/out.txt" 2>&1; rc=$?
 [ $rc -ne 0 ] && grep -q "Entware" "$T/out.txt" && ok "без Entware: понятная ошибка" || bad "отсутствие Entware не замечено"
 newprefix
