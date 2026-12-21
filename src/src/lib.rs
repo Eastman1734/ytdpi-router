@@ -356,6 +356,11 @@ pub struct Config {
     pub verbose: bool,
     /// запасной SOCKS5-прокси (ip:порт), через который идёт трафик, если обход не сработал
     pub fallback: Option<String>,
+    /// логин и пароль запасного SOCKS5-прокси (RFC 1929); без них вход идёт без пароля
+    pub fallback_auth: Option<(String, String)>,
+    /// `логин:пароль` для входа в сам прокси: клиент обязан прислать `Proxy-Authorization: Basic …`, иначе 407.
+    /// Нужен там, где к локальному порту могут подключиться чужие приложения (Android)
+    pub proxy_auth: Option<String>,
     /// разрешить стратегии `case*` при автоподборе (по умолчанию нет: они меняют регистр SNI,
     /// и настоящий TLS-клиент после этого не может завершить рукопожатие — bad record mac)
     pub allow_case: bool,
@@ -392,6 +397,8 @@ impl Default for Config {
             mark: 0,
             verbose: false,
             fallback: None,
+            fallback_auth: None,
+            proxy_auth: None,
             allow_case: false,
             dead_ttl: Duration::from_secs(600),
             dead_max: Duration::from_secs(21600),
@@ -493,6 +500,12 @@ pub fn apply_flag(
         "--sni" => cfg.sni_match = true,
         "--mark" => cfg.mark = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?,
         "--fallback" => cfg.fallback = Some(val(flag)?),
+        "--fallback-auth" => cfg.fallback_auth = Some(split_auth(&val(flag)?).map_err(|e| format!("{flag}: {e}"))?),
+        "--proxy-auth" => {
+            let v = val(flag)?;
+            split_auth(&v).map_err(|e| format!("{flag}: {e}"))?;
+            cfg.proxy_auth = Some(v);
+        }
         "--allow-case" => cfg.allow_case = true,
         "--connect-ms" => {
             let n: u64 = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?;
@@ -872,6 +885,48 @@ async fn read_head(c: &mut TcpStream) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// `логин:пароль` → (логин, пароль); обе части непустые и не длиннее 255 байт (предел RFC 1929).
+fn split_auth(s: &str) -> Result<(String, String), String> {
+    let (u, p) = s.split_once(':').ok_or("ожидается ЛОГИН:ПАРОЛЬ")?;
+    if u.is_empty() || p.is_empty() || u.len() > 255 || p.len() > 255 {
+        return Err("логин и пароль должны быть непустыми и не длиннее 255 байт".into());
+    }
+    Ok((u.to_string(), p.to_string()))
+}
+
+fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Есть ли в заголовках запроса `Proxy-Authorization: Basic …` с нужным `логин:пароль`.
+fn proxy_auth_ok(head: &str, expected: &str) -> bool {
+    let want = base64(expected.as_bytes());
+    head.lines().skip(1).any(|l| {
+        let Some((name, value)) = l.split_once(':') else { return false };
+        if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            return false;
+        }
+        let v = value.trim();
+        match v.split_once(' ') {
+            Some((scheme, token)) => scheme.eq_ignore_ascii_case("basic") && ct_eq(token.trim().as_bytes(), want.as_bytes()),
+            None => false,
+        }
+    })
+}
+
 fn parse_connect(head: &str) -> Option<(String, u16)> {
     let mut it = head.lines().next()?.split_whitespace();
     if it.next()? != "CONNECT" {
@@ -881,19 +936,41 @@ fn parse_connect(head: &str) -> Option<(String, u16)> {
     Some((h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse().ok()?))
 }
 
-/// Подключается к `host:port` через SOCKS5-прокси без пароля (например, локальный вход Xray).
+/// Подключается к `host:port` через SOCKS5-прокси (без пароля или по логину и паролю, RFC 1929).
 /// Домен передаётся прокси как есть, и он сам его разрешает; возвращает соединение,
 /// готовое к передаче данных.
-pub(crate) async fn socks5_connect(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
+pub(crate) async fn socks5_connect(proxy: &str, host: &str, port: u16, auth: Option<&(String, String)>) -> io::Result<TcpStream> {
     let bad = |m: String| io::Error::new(io::ErrorKind::Other, m);
     let work = async {
         let mut s = TcpStream::connect(proxy).await?;
         let _ = s.set_nodelay(true);
-        s.write_all(&[5, 1, 0]).await?;
-        let mut r = [0u8; 2];
-        s.read_exact(&mut r).await?;
-        if r != [5, 0] {
-            return Err(bad("SOCKS5: прокси не принял вход без пароля".into()));
+        match auth {
+            None => {
+                s.write_all(&[5, 1, 0]).await?;
+                let mut r = [0u8; 2];
+                s.read_exact(&mut r).await?;
+                if r != [5, 0] {
+                    return Err(bad("SOCKS5: прокси не принял вход без пароля".into()));
+                }
+            }
+            Some((user, pass)) => {
+                s.write_all(&[5, 1, 2]).await?;
+                let mut r = [0u8; 2];
+                s.read_exact(&mut r).await?;
+                if r != [5, 2] {
+                    return Err(bad("SOCKS5: прокси не принял вход по логину и паролю".into()));
+                }
+                let mut sub = vec![1, user.len() as u8];
+                sub.extend(user.as_bytes());
+                sub.push(pass.len() as u8);
+                sub.extend(pass.as_bytes());
+                s.write_all(&sub).await?;
+                let mut a = [0u8; 2];
+                s.read_exact(&mut a).await?;
+                if a != [1, 0] {
+                    return Err(bad("SOCKS5: прокси отклонил логин или пароль".into()));
+                }
+            }
         }
         let mut req = vec![5, 1, 0];
         match host.parse::<IpAddr>() {
@@ -943,11 +1020,12 @@ pub(crate) async fn socks5_connect(proxy: &str, host: &str, port: u16) -> io::Re
 async fn tunnel_pass(
     client: &mut TcpStream,
     proxy: &str,
+    auth: Option<&(String, String)>,
     host: &str,
     port: u16,
     on_ready: impl FnOnce(),
 ) -> io::Result<()> {
-    let mut up = socks5_connect(proxy, host, port).await?;
+    let mut up = socks5_connect(proxy, host, port, auth).await?;
     on_ready();
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     let _ = copy_bidirectional(client, &mut up).await;
@@ -959,12 +1037,13 @@ async fn tunnel_pass(
 async fn via_fallback(
     client: &mut TcpStream,
     proxy: &str,
+    auth: Option<&(String, String)>,
     host: &str,
     port: u16,
     first: &[u8],
     on_ready: impl FnOnce(),
 ) -> io::Result<()> {
-    let mut up = socks5_connect(proxy, host, port).await?;
+    let mut up = socks5_connect(proxy, host, port, auth).await?;
     up.write_all(first).await?;
     on_ready(); // пишем в лог до прокладки, а не после закрытия соединения
     let _ = copy_bidirectional(client, &mut up).await;
@@ -1126,6 +1205,14 @@ async fn read_first(client: &mut TcpStream) -> io::Result<First> {
 
 async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
     let head = read_head(&mut client).await?;
+    if let Some(expected) = &sh.cfg.proxy_auth {
+        if !proxy_auth_ok(&head, expected) {
+            client
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ytdpi\"\r\nConnection: close\r\n\r\n")
+                .await?;
+            return Ok(());
+        }
+    }
     let Some((host, port)) = parse_connect(&head) else {
         client
             .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
@@ -1152,7 +1239,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
         // выберем после ClientHello (там известно имя из SNI, и туннель сам разрешит его)
         if addrs.iter().all(|a| sh.dead_kind(a.ip()) == Some(Dead::Tcp)) {
             let ready = || sh.log(|| format!("[fallback] {host}:{port} через {proxy}: TCP до адреса не проходил, не пробуем снова"));
-            match tunnel_pass(&mut client, proxy, &host, port, ready).await {
+            match tunnel_pass(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, ready).await {
                 Ok(()) => return Ok(()),
                 Err(e) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e}; пробую напрямую")),
             }
@@ -1168,7 +1255,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
                     sh.mark_dead(a.ip(), Dead::Tcp);
                 }
                 let ready = || sh.log(|| format!("[fallback] {host}:{port} через {proxy}: прямое соединение не установилось"));
-                match tunnel_pass(&mut client, proxy, &host, port, ready).await {
+                match tunnel_pass(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, ready).await {
                     Ok(()) => return Ok(()),
                     Err(e2) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e2}")),
                 }
@@ -1247,7 +1334,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
     if let Some(proxy) = &fb {
         if sh.is_dead(addr.ip()) {
             let ready = || sh.log(|| format!("[fallback] {host}:{port} ({}) через {proxy}: узел помечен глухим", addr.ip()));
-            match via_fallback(&mut client, proxy, &host, port, &first, ready).await {
+            match via_fallback(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, &first, ready).await {
                 Ok(()) => return Ok(()),
                 Err(e) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e}; пробую стратегии")),
             }
@@ -1270,7 +1357,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
             if let Some(proxy) = &fb {
                 sh.mark_dead(addr.ip(), Dead::Hello);
                 let ready = || sh.log(|| format!("[fallback] {host}:{port} ({}) через {proxy}", addr.ip()));
-                if let Err(e) = via_fallback(&mut client, proxy, &host, port, &first, ready).await {
+                if let Err(e) = via_fallback(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, &first, ready).await {
                     sh.log(|| format!("[fallback-fail] {host}:{port}: {e}"));
                 }
             }
@@ -1639,12 +1726,12 @@ mod tests {
     async fn socks5_connect_sends_domain_and_ip_requests() {
         let (addr, seen) = mock_socks(true).await;
         let proxy = addr.to_string();
-        let mut s = socks5_connect(&proxy, "rr4---sn-x.googlevideo.com", 443).await.unwrap();
+        let mut s = socks5_connect(&proxy, "rr4---sn-x.googlevideo.com", 443, None).await.unwrap();
         s.write_all(&hello("rr4---sn-x.googlevideo.com")).await.unwrap();
         let mut r = [0u8; 6];
         s.read_exact(&mut r).await.unwrap();
         assert_eq!(r[0], 0x16);
-        let mut s = socks5_connect(&proxy, "192.0.2.9", 8443).await.unwrap();
+        let mut s = socks5_connect(&proxy, "192.0.2.9", 8443, None).await.unwrap();
         s.write_all(&hello("a.example")).await.unwrap();
         s.read_exact(&mut r).await.unwrap();
         let v = seen.lock().unwrap();
@@ -1653,12 +1740,110 @@ mod tests {
         assert_eq!(v[0].2, hello("rr4---sn-x.googlevideo.com"));
     }
 
+    #[test]
+    fn base64_matches_the_rfc_4648_vectors() {
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
+    }
+
+    #[test]
+    fn proxy_auth_header_is_checked_strictly() {
+        let ok = format!("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example\r\nproxy-authorization: Basic {}\r\n\r\n", base64(b"u:p"));
+        assert!(proxy_auth_ok(&ok, "u:p"));
+        assert!(!proxy_auth_ok(&ok, "u:q"));
+        assert!(!proxy_auth_ok("CONNECT a.example:443 HTTP/1.1\r\n\r\n", "u:p"));
+        assert!(!proxy_auth_ok("CONNECT a.example:443 HTTP/1.1\r\nProxy-Authorization: Bearer abc\r\n\r\n", "u:p"));
+        // the credentials must not be taken from the request line
+        assert!(!proxy_auth_ok(&format!("CONNECT a.example:443 HTTP/1.1 Proxy-Authorization: Basic {}\r\n\r\n", base64(b"u:p")), "u:p"));
+        assert!(split_auth("a:b").is_ok() && split_auth("nocolon").is_err() && split_auth(":x").is_err() && split_auth("x:").is_err());
+    }
+
+    /// SOCKS5-сервер, требующий логин и пароль (RFC 1929).
+    async fn mock_socks_auth(user: &'static str, pass: &'static str) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    if s.read_exact(&mut g).await.is_err() {
+                        return;
+                    }
+                    if g != [5, 1, 2] {
+                        let _ = s.write_all(&[5, 0xff]).await;
+                        return;
+                    }
+                    s.write_all(&[5, 2]).await.unwrap();
+                    let mut v = [0u8; 2];
+                    s.read_exact(&mut v).await.unwrap();
+                    let mut u = vec![0u8; v[1] as usize];
+                    s.read_exact(&mut u).await.unwrap();
+                    let pl = s.read_u8().await.unwrap() as usize;
+                    let mut p = vec![0u8; pl];
+                    s.read_exact(&mut p).await.unwrap();
+                    if v[0] != 1 || u != user.as_bytes() || p != pass.as_bytes() {
+                        let _ = s.write_all(&[1, 1]).await;
+                        return;
+                    }
+                    s.write_all(&[1, 0]).await.unwrap();
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await.unwrap();
+                    let n = s.read_u8().await.unwrap() as usize;
+                    let mut rest = vec![0u8; n + 2];
+                    s.read_exact(&mut rest).await.unwrap();
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    let mut sink = [0u8; 64];
+                    while matches!(s.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_with_username_and_password() {
+        let addr = mock_socks_auth("user", "secret").await.to_string();
+        let good = ("user".to_string(), "secret".to_string());
+        let bad = ("user".to_string(), "wrong".to_string());
+        assert!(socks5_connect(&addr, "a.example", 443, Some(&good)).await.is_ok());
+        assert!(socks5_connect(&addr, "a.example", 443, Some(&bad)).await.is_err(), "wrong password");
+        assert!(socks5_connect(&addr, "a.example", 443, None).await.is_err(), "a proxy that wants a password must not be used without one");
+    }
+
+    #[tokio::test]
+    async fn listener_with_proxy_auth_answers_407_without_credentials() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let _ = target.accept().await;
+            }
+        });
+        let args = flags(&["--listen", "127.0.0.1:0", "--hosts", "nothing.example", "--proxy-auth", "user:secret"]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh));
+
+        let ask = |extra: String| async move {
+            let mut c = TcpStream::connect(proxy).await.unwrap();
+            c.write_all(format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n{extra}\r\n").as_bytes()).await.unwrap();
+            timeout(Duration::from_secs(5), read_head(&mut c)).await.expect("no answer").unwrap()
+        };
+        assert!(ask(String::new()).await.starts_with("HTTP/1.1 407"));
+        assert!(ask(format!("Proxy-Authorization: Basic {}\r\n", base64(b"user:wrong"))).await.starts_with("HTTP/1.1 407"));
+        let good = ask(format!("Proxy-Authorization: Basic {}\r\n", base64(b"user:secret"))).await;
+        assert!(good.starts_with("HTTP/1.1 200"), "{good}");
+    }
+
     #[tokio::test]
     async fn socks5_connect_fails_cleanly_when_proxy_is_down() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         drop(l);
-        assert!(socks5_connect(&addr.to_string(), "a.example", 443).await.is_err());
+        assert!(socks5_connect(&addr.to_string(), "a.example", 443, None).await.is_err());
     }
 
     /// Сервер, который принимает соединения и молчит (как узел, у которого режется рукопожатие);
