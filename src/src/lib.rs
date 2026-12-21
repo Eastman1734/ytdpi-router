@@ -33,11 +33,13 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
+    io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::{sleep, sleep_until, timeout, Instant as TInstant},
@@ -60,6 +62,20 @@ pub(crate) const E_CLOSED: &str = "соединение закрыто серв�
 pub(crate) const E_WRITE: &str = "ошибка записи";
 
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
+
+/// Соединение короче этого срока «зависшим» не считается: клиент мог просто закрыть его сам.
+const STALL_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
+/// Сколько байт клиент должен отправить после ответа сервера, чтобы считать, что он закончил рукопожатие
+/// (CCS + Finished: от 64 байт у TLS 1.3, около 90 у TLS 1.2; зашифрованный alert с CCS не дотягивает).
+const HANDSHAKE_SENT: usize = 40;
+/// Столько отправлено, если после рукопожатия клиент отправил ещё и запрос (Finished занимает до 80 байт).
+const REQUEST_SENT: usize = 160;
+/// Сколько раз подряд стратегия должна зависнуть, чтобы перестать быть первой.
+const STALL_STRIKES: u32 = 2;
+/// Сколько различных стратегий должно зависнуть, чтобы узел уходил в запасной путь (но не больше, чем есть).
+const STALL_STRATEGIES: usize = 4;
+/// Сколько помним зависания.
+const STALL_TTL: Duration = Duration::from_secs(600);
 
 // ---------- стратегии ----------
 
@@ -536,6 +552,14 @@ pub fn apply_flag(
 struct KeyState {
     winner: Option<usize>,
     fails: u32,
+    /// стратегии, после которых рукопожатие не доходило до конца или сервер замолкал: (сколько раз, когда в последний)
+    stalls: HashMap<usize, (u32, Instant)>,
+}
+
+impl KeyState {
+    fn is_stalled(&self, idx: usize) -> bool {
+        self.stalls.get(&idx).is_some_and(|(n, at)| *n >= STALL_STRIKES && at.elapsed() < STALL_TTL)
+    }
 }
 
 /// Почему IP помечен глухим: TCP не устанавливается (connect не проходит) или TCP есть, а рукопожатие
@@ -649,7 +673,7 @@ impl Shared {
                             if STRATEGIES[i].case && !cfg.allow_case {
                                 continue; // такой «победитель» ломает TLS, подберём заново
                             }
-                            map.insert(k.trim().to_string(), KeyState { winner: Some(i), fails: 0 });
+                            map.insert(k.trim().to_string(), KeyState { winner: Some(i), ..Default::default() });
                         }
                     }
                 }
@@ -804,19 +828,74 @@ impl Shared {
             .cloned()
     }
 
-    /// В каком порядке пробовать стратегии: сначала победитель, потом остальные.
+    /// В каком порядке пробовать стратегии: сначала победитель, потом остальные;
+    /// недавно зависавшие (см. `record_stall`) уходят в конец.
     fn order(&self, key: &str) -> Vec<usize> {
         if let Some(i) = self.fixed {
             return vec![i];
         }
-        let w = self.state.lock().unwrap().get(key).and_then(|s| s.winner);
+        let (w, stalled) = {
+            let st = self.state.lock().unwrap();
+            match st.get(key) {
+                Some(e) => (e.winner, (0..STRATEGIES.len()).filter(|i| e.is_stalled(*i)).collect::<Vec<_>>()),
+                None => (None, vec![]),
+            }
+        };
         let usable = |i: usize| self.cfg.allow_case || !STRATEGIES[i].case;
         let mut v = Vec::with_capacity(STRATEGIES.len());
-        if let Some(w) = w.filter(|i| usable(*i)) {
+        if let Some(w) = w.filter(|i| usable(*i) && !stalled.contains(i)) {
             v.push(w);
         }
-        v.extend((0..STRATEGIES.len()).filter(|i| Some(*i) != w && usable(*i)));
+        v.extend((0..STRATEGIES.len()).filter(|i| Some(*i) != w && usable(*i) && !stalled.contains(i)));
+        v.extend(stalled.iter().copied().filter(|i| usable(*i)));
         v
+    }
+
+    /// Рукопожатие по этой стратегии не закончилось или сервер замолчал после него. Два раза подряд —
+    /// стратегия перестаёт быть победителем и в переборе идёт последней: ServerHello пришёл, но дальше толку нет.
+    fn record_stall(&self, key: &str, idx: usize) {
+        if self.fixed.is_some() {
+            return;
+        }
+        let dropped = {
+            let mut st = self.state.lock().unwrap();
+            let e = st.entry(key.to_string()).or_default();
+            let c = e.stalls.entry(idx).or_insert((0, Instant::now()));
+            if c.1.elapsed() >= STALL_TTL {
+                c.0 = 0;
+            }
+            *c = (c.0 + 1, Instant::now());
+            let strikes = c.0;
+            if strikes >= STALL_STRIKES && e.winner == Some(idx) {
+                e.winner = None;
+                e.fails = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if dropped {
+            self.log(|| format!("[unlearn] {key}: {} зависает после ServerHello", STRATEGIES[idx].name));
+            self.save();
+        }
+    }
+
+    /// Соединение дошло до обмена данными в обе стороны: зависания этой стратегии забываем.
+    fn record_alive(&self, key: &str, idx: usize) {
+        if let Some(e) = self.state.lock().unwrap().get_mut(key) {
+            e.stalls.remove(&idx);
+        }
+    }
+
+    /// Зависали ли уже многие стратегии: тогда этому ключу лучше идти в запасной путь, а не перебирать дальше.
+    fn all_stalled(&self, key: &str) -> bool {
+        if self.fixed.is_some() {
+            return false;
+        }
+        let usable = (0..STRATEGIES.len()).filter(|i| self.cfg.allow_case || !STRATEGIES[*i].case).count();
+        let st = self.state.lock().unwrap();
+        let n = st.get(key).map_or(0, |e| (0..STRATEGIES.len()).filter(|i| e.is_stalled(*i)).count());
+        n >= STALL_STRATEGIES.min(usable)
     }
 
     fn record_win(&self, key: &str, idx: usize) {
@@ -826,6 +905,10 @@ impl Shared {
         let changed = {
             let mut st = self.state.lock().unwrap();
             let e = st.entry(key.to_string()).or_default();
+            if e.is_stalled(idx) {
+                // ответила, но после ответа зависала: победителем не назначаем
+                return;
+            }
             let c = e.winner != Some(idx);
             e.winner = Some(idx);
             e.fails = 0;
@@ -1103,6 +1186,75 @@ async fn attempt(
 struct Win {
     up: TcpStream,
     reply: Vec<u8>,
+    idx: usize,
+}
+
+/// Обёртка над соединением с сервером: считает, что прошло после ответа сервера на ClientHello.
+/// Всё, что идёт через неё, относится уже к рукопожатию и данным (ответ `reply` отдан клиенту отдельно).
+struct Watch {
+    inner: TcpStream,
+    /// сколько байт клиент отправил серверу
+    sent: usize,
+    /// сервер прислал что-то уже после того, как клиент завершил рукопожатие
+    confirmed: bool,
+}
+
+impl Watch {
+    fn new(inner: TcpStream) -> Self {
+        Watch { inner, sent: 0, confirmed: false }
+    }
+}
+
+impl AsyncRead for Watch {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before && this.sent >= HANDSHAKE_SENT {
+            this.confirmed = true;
+        }
+        r
+    }
+}
+
+impl AsyncWrite for Watch {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(n)) = &r {
+            this.sent += *n;
+        }
+        r
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Пересылка после победы стратегии. ServerHello ещё не значит, что обход работает: у части сетей данные
+/// режутся уже после него. Поэтому по итогам соединения решаем, что было:
+/// - клиент закончил рукопожатие, и сервер что-то прислал после этого — стратегия рабочая;
+/// - клиент так и не отправил свою часть рукопожатия, а соединение прожило дольше `STALL_AFTER` — до клиента
+///   не дошёл ответ сервера целиком;
+/// - клиент отправил запрос, а сервер не прислал ни байта — зависание;
+/// - остальное (в том числе короткие соединения) выводов не даёт.
+async fn relay_watched(sh: &Shared, key: &str, host: &str, port: u16, idx: usize, client: &mut TcpStream, up: TcpStream) {
+    let t0 = Instant::now();
+    let mut w = Watch::new(up);
+    let _ = copy_bidirectional(client, &mut w).await;
+    let name = STRATEGIES[idx].name;
+    if w.confirmed {
+        sh.record_alive(key, idx);
+    } else if t0.elapsed() >= STALL_AFTER && (w.sent < HANDSHAKE_SENT || w.sent >= REQUEST_SENT) {
+        sh.log(|| {
+            let why = if w.sent < HANDSHAKE_SENT { "клиент не закончил рукопожатие" } else { "сервер не ответил на запрос" };
+            format!("[stall] {host}:{port} {name}: {why} ({} мс, от клиента {} Б)", t0.elapsed().as_millis(), w.sent)
+        });
+        sh.record_stall(key, idx);
+    }
 }
 
 /// Перебирает стратегии. Без `hedge` — строго по очереди; с `hedge` следующая стратегия
@@ -1161,7 +1313,7 @@ async fn race(
                                 }
                             }
                             sh.record_win(key, idx);
-                            return Some(Win { up, reply });
+                            return Some(Win { up, reply, idx });
                         }
                         Err(why) => {
                             sh.log(|| format!("[fail] {host}:{port} {name} → {why} ({ms} мс)"));
@@ -1341,16 +1493,27 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
         }
     }
 
+    // обход «проходит» (ServerHello приходит), но после него данные не идут ни с одной стратегией: идём в запасной путь
+    if let Some(proxy) = &fb {
+        if sh.all_stalled(&key) {
+            let ready = || sh.log(|| format!("[fallback] {host}:{port} через {proxy}: стратегии зависают после ServerHello"));
+            match via_fallback(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, &first, ready).await {
+                Ok(()) => return Ok(()),
+                Err(e) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e}; пробую стратегии")),
+            }
+        }
+    }
+
     let first = Arc::new(first);
     let order = sh.order(&key);
     let total = order.len();
     match race(&sh, &key, &host, port, first.clone(), &order, ordered, Some(upstream)).await {
-        Some(mut w) => {
+        Some(w) => {
             if let Ok(pa) = w.up.peer_addr() {
                 sh.forgive(pa.ip());
             }
             client.write_all(&w.reply).await?;
-            let _ = copy_bidirectional(&mut client, &mut w.up).await;
+            relay_watched(&sh, &key, &host, port, w.idx, &mut client, w.up).await;
         }
         None => {
             sh.log(|| format!("[giveup] {host}:{port}: ни одна из {total} стратегий не сработала"));
@@ -1924,6 +2087,183 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(with_data(&counts), before, "на глухой узел не должно уходить ни одной пробы");
+    }
+
+    #[test]
+    fn stalled_strategy_is_demoted_and_not_reelected() {
+        let sh = Shared::new(Config::default()).unwrap();
+        sh.record_win("k", 3);
+        sh.record_stall("k", 3);
+        assert_eq!(sh.order("k")[0], 3, "одного зависания мало");
+        sh.record_stall("k", 3);
+        let o = sh.order("k");
+        assert_eq!(o[0], 0);
+        assert_eq!(*o.last().unwrap(), 3, "зависавшая стратегия идёт последней");
+        sh.record_win("k", 3);
+        assert_eq!(sh.order("k")[0], 0, "зависавшая стратегия не становится победителем снова");
+        // успешная передача данных снимает отметку
+        sh.record_alive("k", 3);
+        sh.record_win("k", 3);
+        assert_eq!(sh.order("k")[0], 3);
+    }
+
+    #[test]
+    fn many_stalled_strategies_mean_fallback() {
+        let sh = Shared::new(Config::default()).unwrap();
+        for i in 0..STALL_STRATEGIES - 1 {
+            sh.record_stall("k", i);
+            sh.record_stall("k", i);
+        }
+        assert!(!sh.all_stalled("k"));
+        sh.record_stall("k", STALL_STRATEGIES - 1);
+        assert!(!sh.all_stalled("k"), "одно зависание не считается");
+        sh.record_stall("k", STALL_STRATEGIES - 1);
+        assert!(sh.all_stalled("k"));
+        assert!(!sh.all_stalled("other"));
+    }
+
+    /// Сервер отвечает ServerHello-подобным ответом на первый пакет и дальше молчит.
+    async fn hello_then_silent() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s.write_all(&[0x16, 3, 3, 0, 1, 2]).await;
+                    }
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        addr
+    }
+
+    /// Как hello_then_silent, но после «рукопожатия» клиента отвечает (как сервер, присылающий тикеты или SETTINGS).
+    async fn hello_then_answers() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s.write_all(&[0x16, 3, 3, 0, 1, 2]).await;
+                    }
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {
+                        let _ = s.write_all(&[0x17, 3, 3, 0, 1, 2]).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn stall_proxy(target: SocketAddr, extra: &[&str]) -> (SocketAddr, Arc<Shared>) {
+        let port = target.port().to_string();
+        let mut v = vec![
+            "--listen", "127.0.0.1:0", "--hosts", "blocked.example", "--ports", port.as_str(),
+            "--sni", "--probe-ms", "500", "--hedge-ms", "0", "--budget-ms", "1000",
+        ];
+        v.extend_from_slice(extra);
+        let args = flags(&v);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh.clone()));
+        (proxy, sh)
+    }
+
+    #[tokio::test]
+    async fn connection_that_goes_quiet_after_server_hello_demotes_the_strategy() {
+        let target = hello_then_silent().await;
+        let (proxy, sh) = stall_proxy(target, &[]).await;
+        let first = sh.order("blocked.example")[0];
+        for _ in 0..2 {
+            // клиент получил ответ, но «рукопожатия» не продолжил: ждёт, как при потерянном хвосте ответа
+            let (c, _, r) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            assert_eq!(r[0], 0x16);
+            tokio::time::sleep(STALL_AFTER + Duration::from_millis(200)).await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let o = sh.order("blocked.example");
+        assert_ne!(o[0], first, "после двух зависаний первой должна идти другая стратегия");
+        assert_eq!(*o.last().unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn short_and_idle_connections_do_not_count_as_stalls() {
+        let target = hello_then_silent().await;
+        let (proxy, sh) = stall_proxy(target, &[]).await;
+        let first = sh.order("blocked.example")[0];
+        for _ in 0..3 {
+            // закрыто клиентом сразу: вывода нет
+            let (c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // клиент закончил рукопожатие (64 байта), запроса нет, сервер молчит: тоже вывода нет
+        for _ in 0..3 {
+            let (mut c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            c.write_all(&[0u8; 64]).await.unwrap();
+            tokio::time::sleep(STALL_AFTER + Duration::from_millis(200)).await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(sh.order("blocked.example")[0], first);
+    }
+
+    #[tokio::test]
+    async fn silence_after_a_request_counts_as_stall() {
+        let target = hello_then_silent().await;
+        let (proxy, sh) = stall_proxy(target, &[]).await;
+        let first = sh.order("blocked.example")[0];
+        for _ in 0..2 {
+            let (mut c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            c.write_all(&[0u8; 400]).await.unwrap();
+            tokio::time::sleep(STALL_AFTER + Duration::from_millis(200)).await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_ne!(sh.order("blocked.example")[0], first);
+    }
+
+    #[tokio::test]
+    async fn working_connection_keeps_the_strategy() {
+        let target = hello_then_answers().await;
+        let (proxy, sh) = stall_proxy(target, &[]).await;
+        let first = sh.order("blocked.example")[0];
+        for _ in 0..3 {
+            let (mut c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            c.write_all(&[0u8; 64]).await.unwrap();
+            let mut r = [0u8; 6];
+            timeout(Duration::from_secs(2), c.read_exact(&mut r)).await.expect("нет данных").unwrap();
+            tokio::time::sleep(STALL_AFTER + Duration::from_millis(200)).await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(sh.is_winner("blocked.example", first));
+    }
+
+    #[tokio::test]
+    async fn all_strategies_stalled_goes_to_fallback() {
+        let target = hello_then_silent().await;
+        let (socks, seen) = mock_socks(true).await;
+        let (proxy, sh) = stall_proxy(target, &["--fallback", &socks.to_string()]).await;
+        for i in 0..STALL_STRATEGIES {
+            sh.record_stall("blocked.example", i);
+            sh.record_stall("blocked.example", i);
+        }
+        let (_c, t, r) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+        assert_eq!(r[0], 0x16);
+        assert!(t < Duration::from_millis(300), "должен идти сразу в запасной путь: {t:?}");
+        let v = seen.lock().unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, "x.blocked.example");
     }
 
     fn dead_cfg(ttl: u64, max: u64) -> Config {
