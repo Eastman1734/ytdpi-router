@@ -63,6 +63,15 @@ pub(crate) const E_WRITE: &str = "ошибка записи";
 
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
 
+type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+static LOG_SINK: Mutex<Option<LogSink>> = Mutex::new(None);
+
+/// Куда писать строки лога вместо stderr (нужно там, где stderr никто не видит, например в приложении на Android).
+/// Строки пишутся только при `verbose`. `None` возвращает вывод в stderr.
+pub fn set_log_sink(sink: Option<LogSink>) {
+    *LOG_SINK.lock().unwrap() = sink;
+}
+
 /// Соединение короче этого срока «зависшим» не считается: клиент мог просто закрыть его сам.
 const STALL_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
 /// Сколько байт клиент должен отправить после ответа сервера, чтобы считать, что он закончил рукопожатие
@@ -808,7 +817,12 @@ impl Shared {
 
     fn log(&self, f: impl FnOnce() -> String) {
         if self.cfg.verbose {
-            eprintln!("{}", f());
+            let m = f();
+            let sink = LOG_SINK.lock().unwrap().clone();
+            match sink {
+                Some(sink) => sink(&m),
+                None => eprintln!("{m}"),
+            }
         }
     }
 
@@ -1195,13 +1209,15 @@ struct Watch {
     inner: TcpStream,
     /// сколько байт клиент отправил серверу
     sent: usize,
+    /// сколько байт сервер прислал клиенту
+    recv: usize,
     /// сервер прислал что-то уже после того, как клиент завершил рукопожатие
     confirmed: bool,
 }
 
 impl Watch {
     fn new(inner: TcpStream) -> Self {
-        Watch { inner, sent: 0, confirmed: false }
+        Watch { inner, sent: 0, recv: 0, confirmed: false }
     }
 }
 
@@ -1210,8 +1226,11 @@ impl AsyncRead for Watch {
         let this = self.get_mut();
         let before = buf.filled().len();
         let r = Pin::new(&mut this.inner).poll_read(cx, buf);
-        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before && this.sent >= HANDSHAKE_SENT {
-            this.confirmed = true;
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.recv += buf.filled().len() - before;
+            if this.sent >= HANDSHAKE_SENT {
+                this.confirmed = true;
+            }
         }
         r
     }
@@ -1246,6 +1265,15 @@ async fn relay_watched(sh: &Shared, key: &str, host: &str, port: u16, idx: usize
     let mut w = Watch::new(up);
     let _ = copy_bidirectional(client, &mut w).await;
     let name = STRATEGIES[idx].name;
+    sh.log(|| {
+        format!(
+            "[end] {host}:{port} {name}: клиент отправил {} Б, сервер прислал {} Б после ответа, {} мс, подтверждено: {}",
+            w.sent,
+            w.recv,
+            t0.elapsed().as_millis(),
+            if w.confirmed { "да" } else { "нет" }
+        )
+    });
     if w.confirmed {
         sh.record_alive(key, idx);
     } else if t0.elapsed() >= STALL_AFTER && (w.sent < HANDSHAKE_SENT || w.sent >= REQUEST_SENT) {
@@ -1372,6 +1400,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
         return Ok(());
     };
     let key = sh.key_for(&host, port);
+    sh.log(|| format!("[req] {host}:{port}{}", if key.is_some() { "" } else { " (не из списка)" }));
 
     let ips = match sh.resolver.lookup(&host, key.is_some()).await {
         Ok(v) if !v.is_empty() => v,
@@ -2105,6 +2134,21 @@ mod tests {
         sh.record_alive("k", 3);
         sh.record_win("k", 3);
         assert_eq!(sh.order("k")[0], 3);
+    }
+
+    #[test]
+    fn log_goes_to_the_sink_when_verbose() {
+        let got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let g2 = got.clone();
+        set_log_sink(Some(Arc::new(move |m: &str| g2.lock().unwrap().push(m.to_string()))));
+        let mut cfg = Config::default();
+        cfg.verbose = true;
+        let sh = Shared::new(cfg).unwrap();
+        sh.log(|| "hello".to_string());
+        let quiet = Shared::new(Config::default()).unwrap();
+        quiet.log(|| "not logged".to_string());
+        set_log_sink(None);
+        assert_eq!(*got.lock().unwrap(), vec!["hello".to_string()]);
     }
 
     #[test]
