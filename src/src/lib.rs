@@ -2627,7 +2627,7 @@ mod tests {
         let mut cfg = dead_cfg(600, 3600);
         cfg.dead_file = Some(path.clone());
         let sh = Shared::new(cfg.clone()).unwrap();
-        let ip: IpAddr = "37.79.210.16".parse().unwrap();
+        let ip: IpAddr = "203.0.113.16".parse().unwrap();
         let now = Instant::now();
         sh.mark_dead_at(ip, Dead::Hello, now);
         sh.mark_dead_at(ip, Dead::Hello, now + Duration::from_secs(700)); // вторая подряд: 1200 с
