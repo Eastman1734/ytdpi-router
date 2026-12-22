@@ -160,7 +160,8 @@ fi
 # ---- автооткат обновления: копия прежней версии в ОЗУ (/tmp); любой сбой до успешной проверки возвращает её
 RB=""
 rollback() {
-  trap - EXIT INT TERM HUP
+  trap '' PIPE HUP INT TERM  # откат доводим до конца, даже если оборвалась сессия
+  trap - EXIT
   set +e
   echo "Обновление не удалось, возвращаю прежнюю версию ..." >&2
   "$INIT" stop > /dev/null 2>&1
@@ -199,7 +200,7 @@ if [ -x "$PREFIX/usr/bin/ytdpi" ] && [ -f "$INIT" ] && [ -d "$SHARE" ]; then
   RB=/tmp/ytdpi-rollback.$$
   { mkdir -p "$RB" && cp -p "$PREFIX/usr/bin/ytdpi" "$RB/ytdpi" && cp -p "$INIT" "$RB/init" && cp -R "$SHARE" "$RB/share"; } \
     || { rm -rf "$RB"; die "не удалось сохранить копию прежней версии, обновление не начато"; }
-  trap rollback EXIT INT TERM HUP
+  trap rollback EXIT INT TERM HUP PIPE
 fi
 [ -x "$INIT" ] && "$INIT" stop > /dev/null 2>&1 || true
 
@@ -255,7 +256,7 @@ if [ "$NO_START" = 0 ]; then
   "$INIT" start || die "ytdpi не запустился (см. сообщение выше)"
   healthy || die "ytdpi не слушает свой порт после запуска"
 fi
-if [ -n "$RB" ]; then trap - EXIT INT TERM HUP; rm -rf "$RB"; fi
+if [ -n "$RB" ]; then trap - EXIT INT TERM HUP PIPE; rm -rf "$RB"; fi
 
 if [ "$DO_XRAY" = 1 ]; then
   if ! command -v jq > /dev/null 2>&1; then
