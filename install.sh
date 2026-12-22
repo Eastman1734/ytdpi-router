@@ -157,7 +157,50 @@ if [ -n "$PROFILES_ARG" ]; then
   done
 fi
 
+# ---- автооткат обновления: копия прежней версии в ОЗУ (/tmp); любой сбой до успешной проверки возвращает её
+RB=""
+rollback() {
+  trap - EXIT INT TERM HUP
+  set +e
+  echo "Обновление не удалось, возвращаю прежнюю версию ..." >&2
+  "$INIT" stop > /dev/null 2>&1
+  rm -f "$PREFIX/usr/bin/ytdpi" "$PREFIX/usr/bin/ytdpi.new"
+  rm -rf "$SHARE"
+  if cp -p "$RB/ytdpi" "$PREFIX/usr/bin/ytdpi" && cp -p "$RB/init" "$INIT" && cp -R "$RB/share" "$SHARE"; then
+    [ "$NO_START" = 1 ] || "$INIT" start
+    rm -rf "$RB"
+    echo "Прежняя версия возвращена." >&2
+  else
+    echo "ОТКАТ НЕ УДАЛСЯ, копия прежней версии лежит в $RB" >&2
+  fi
+  [ -n "${YTDPI_CLEANUP:-}" ] && rm -rf "$YTDPI_CLEANUP"
+  exit 1
+}
+# слушает ли кто-то порт ytdpi
+listening() {
+  hex=$(printf '%04X' "${1##*:}")
+  cat /proc/net/tcp /proc/net/tcp6 2> /dev/null | awk -v p=":$hex" '$4 == "0A" && substr($2, length($2) - 4) == p { f = 1 } END { exit !f }'
+}
+# порт открылся за 10 секунд и всё ещё открыт через 3 секунды
+healthy() {
+  # shellcheck source=/dev/null
+  l=$(LISTEN=127.0.0.1:18080; [ -f "$CONF" ] && . "$CONF" > /dev/null 2>&1; echo "$LISTEN")
+  i=0
+  while ! listening "$l"; do
+    i=$((i + 1)); [ "$i" -ge 10 ] && return 1
+    sleep 1
+  done
+  sleep 3
+  listening "$l"
+}
+
 echo "Устанавливаю ytdpi-router $PKG_VER в $PREFIX ..."
+if [ -x "$PREFIX/usr/bin/ytdpi" ] && [ -f "$INIT" ] && [ -d "$SHARE" ]; then
+  RB=/tmp/ytdpi-rollback.$$
+  { mkdir -p "$RB" && cp -p "$PREFIX/usr/bin/ytdpi" "$RB/ytdpi" && cp -p "$INIT" "$RB/init" && cp -R "$SHARE" "$RB/share"; } \
+    || { rm -rf "$RB"; die "не удалось сохранить копию прежней версии, обновление не начато"; }
+  trap rollback EXIT INT TERM HUP
+fi
 [ -x "$INIT" ] && "$INIT" stop > /dev/null 2>&1 || true
 
 mkdir -p "$PREFIX/usr/bin" "$PREFIX/etc/ytdpi" "$SHARE" "$BINLINK" "$PREFIX/var/run"
@@ -210,11 +253,16 @@ fi
 if [ "$NO_START" = 0 ]; then
   [ "$PLATFORM" = openwrt ] && "$INIT" enable
   "$INIT" start || die "ytdpi не запустился (см. сообщение выше)"
+  healthy || die "ytdpi не слушает свой порт после запуска"
 fi
+if [ -n "$RB" ]; then trap - EXIT INT TERM HUP; rm -rf "$RB"; fi
 
 if [ "$DO_XRAY" = 1 ]; then
   if ! command -v jq > /dev/null 2>&1; then
-    command -v opkg > /dev/null 2>&1 && opkg install jq || die "нужен jq: opkg install jq"
+    if command -v opkg > /dev/null 2>&1; then opkg install jq
+    elif command -v apk > /dev/null 2>&1; then apk add jq
+    fi
+    command -v jq > /dev/null 2>&1 || die "нужен jq: opkg install jq (OpenWrt 25.12 и новее: apk add jq)"
   fi
   sh "$SHARE/apply-xray.sh"
 else

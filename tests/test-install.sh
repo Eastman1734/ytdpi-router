@@ -69,6 +69,17 @@ check "custom.txt не тронут" cmp "$T/custom.before" "$O/etc/ytdpi/custom
 check "ytdpi.conf не тронут" cmp "$T/conf.before" "$O/etc/ytdpi/ytdpi.conf"
 nocheck "устаревший файл списка удалён" test -e "$O/share/ytdpi/lists/stale.txt"
 
+echo "== автооткат: новая версия не запускается"
+cc -DBROKEN -o "$T/broken" "$HERE/fake-ytdpi.c"
+sh "$ROOT/scripts/make-release.sh" v9.9.10 aarch64 "$T/broken" "$T/dist.broken" > /dev/null
+newprefix; inst > /dev/null 2>&1; cp "$O/usr/bin/ytdpi" "$T/bin.good"
+PREFIX="$O" ARCH=aarch64 YTDPI_BASE_URL="file://$T/dist.broken" sh "$ROOT/install.sh" > "$T/out.txt" 2>&1; rc=$?
+[ $rc -ne 0 ] && grep -q "Прежняя версия возвращена" "$T/out.txt" && ok "сломанное обновление откатилось" || { bad "отката не было"; cat "$T/out.txt"; }
+check "бинарник прежний" cmp "$T/bin.good" "$O/usr/bin/ytdpi"
+check "VERSION прежняя" grep -qx v9.9.9 "$O/share/ytdpi/VERSION"
+check "прежняя версия снова работает" env PREFIX="$O" sh "$O/etc/init.d/S52ytdpi" status
+env PREFIX="$O" sh "$O/etc/init.d/S52ytdpi" stop > /dev/null 2>&1
+
 echo "== защита от плохой загрузки"
 newprefix; inst --no-start > /dev/null 2>&1; cp "$O/usr/bin/ytdpi" "$T/bin.before"
 cp -r "$T/dist" "$T/dist.bad"; printf 'junk' >> "$T/dist.bad/ytdpi-router-aarch64.tar.gz"
