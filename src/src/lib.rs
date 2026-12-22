@@ -86,6 +86,19 @@ const STALL_STRATEGIES: usize = 4;
 /// Сколько помним зависания.
 const STALL_TTL: Duration = Duration::from_secs(600);
 
+/// Заморозка соединения после ~16-20 КБ от сервера («tcp 16-20»): сервер отдал столько, потом пакеты перестали
+/// приходить, а ответ остался оборванным посреди TLS-записи. Нарезка внутри соединения её не лечит, помогает
+/// только другой путь. Нижняя и верхняя границы объёма, который сервер успел отдать за соединение:
+const FREEZE_MIN: usize = 4 * 1024;
+/// Если с IP хоть раз пришло больше этого за одно соединение, заморозки на нём нет.
+const FREEZE_MAX: usize = 64 * 1024;
+/// Сколько сервер должен молчать до конца соединения, чтобы считать это заморозкой.
+const FREEZE_IDLE: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(5) };
+/// Сколько таких соединений на один IP нужно, чтобы пометить его.
+const FREEZE_STRIKES: u32 = 2;
+/// Как долго помним такие соединения.
+const FREEZE_WINDOW: Duration = Duration::from_secs(600);
+
 // ---------- стратегии ----------
 
 /// Позиция в payload TLS-записи (то есть в ClientHello без 5-байтного заголовка записи).
@@ -577,6 +590,8 @@ impl KeyState {
 enum Dead {
     Tcp,
     Hello,
+    /// соединение замораживается после ~16-20 КБ от сервера
+    Freeze,
 }
 
 /// Запись о «глухом» IP: до какого момента помним и сколько неудач подряд (от этого растёт срок).
@@ -591,6 +606,7 @@ fn dead_kind_str(k: Dead) -> &'static str {
     match k {
         Dead::Tcp => "tcp",
         Dead::Hello => "hello",
+        Dead::Freeze => "freeze",
     }
 }
 
@@ -617,6 +633,7 @@ fn load_dead(cfg: &Config) -> HashMap<IpAddr, DeadEntry> {
         let kind = match kind {
             "tcp" => Dead::Tcp,
             "hello" => Dead::Hello,
+            "freeze" => Dead::Freeze,
             _ => continue,
         };
         let (Ok(streak), Ok(until_u)) = (streak.parse::<u32>(), until_u.parse::<u64>()) else { continue };
@@ -644,6 +661,8 @@ struct Shared {
     state: Mutex<HashMap<String, KeyState>>,
     /// IP, для которых недавно не сработала ни одна стратегия (до какого момента помним)
     dead: Mutex<HashMap<IpAddr, DeadEntry>>,
+    /// IP, соединения с которых оборвались заморозкой: (сколько раз, когда в последний)
+    freezes: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     resolver: Resolver,
 }
 
@@ -696,7 +715,7 @@ impl Shared {
         }
         let resolver = Resolver::new(servers, cfg.ipv4_only);
         let dead = load_dead(&cfg);
-        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(dead), resolver })
+        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(dead), freezes: Mutex::new(HashMap::new()), resolver })
     }
 
     /// Верхняя граница срока метки.
@@ -761,7 +780,54 @@ impl Shared {
         if self.cfg.dead_ttl.is_zero() {
             return;
         }
-        let had = self.dead.lock().unwrap().remove(&ip).is_some();
+        let had = {
+            let mut d = self.dead.lock().unwrap();
+            match d.get(&ip) {
+                // обход «проходит», а данные замораживаются: рукопожатие этого не отменяет
+                Some(e) if e.kind == Dead::Freeze => false,
+                Some(_) => d.remove(&ip).is_some(),
+                None => false,
+            }
+        };
+        if had {
+            self.save_dead();
+        }
+    }
+
+    /// Соединение с этого IP оборвалось заморозкой. Два таких подряд (и ни одного, отдавшего больше `FREEZE_MAX`):
+    /// IP помечается глухим, следующие соединения идут в запасной путь. Без запасного пути метку не ставим.
+    fn record_freeze(&self, ip: IpAddr, got: usize) {
+        let hits = {
+            let mut m = self.freezes.lock().unwrap();
+            if m.len() >= 1024 {
+                m.retain(|_, (_, at)| at.elapsed() < FREEZE_WINDOW);
+            }
+            let e = m.entry(ip).or_insert((0, Instant::now()));
+            if e.1.elapsed() >= FREEZE_WINDOW {
+                e.0 = 0;
+            }
+            *e = (e.0 + 1, Instant::now());
+            e.0
+        };
+        self.log(|| format!("[freeze] {ip}: сервер отдал {got} Б и замолчал посреди записи TLS ({hits} из {FREEZE_STRIKES})"));
+        if hits >= FREEZE_STRIKES && self.cfg.fallback.is_some() {
+            self.mark_dead(ip, Dead::Freeze);
+        }
+    }
+
+    /// Соединение с этого IP отдало больше `FREEZE_MAX`: заморозки на нём нет, прежние подозрения снимаем.
+    fn clear_freeze(&self, ip: IpAddr) {
+        self.freezes.lock().unwrap().remove(&ip);
+        if self.cfg.dead_ttl.is_zero() {
+            return;
+        }
+        let had = {
+            let mut d = self.dead.lock().unwrap();
+            match d.get(&ip) {
+                Some(e) if e.kind == Dead::Freeze => d.remove(&ip).is_some(),
+                _ => false,
+            }
+        };
         if had {
             self.save_dead();
         }
@@ -1203,6 +1269,46 @@ struct Win {
     idx: usize,
 }
 
+/// Следит за границами TLS-записей в потоке от сервера: оборвался ли поток посреди записи.
+/// Содержимое не читается, смотрятся только пятибайтные заголовки.
+#[derive(Default)]
+struct Records {
+    hdr: [u8; 5],
+    have: usize,
+    left: usize,
+    bad: bool,
+}
+
+impl Records {
+    fn feed(&mut self, mut b: &[u8]) {
+        while !b.is_empty() && !self.bad {
+            if self.left > 0 {
+                let n = self.left.min(b.len());
+                self.left -= n;
+                b = &b[n..];
+                continue;
+            }
+            let n = (5 - self.have).min(b.len());
+            self.hdr[self.have..self.have + n].copy_from_slice(&b[..n]);
+            self.have += n;
+            b = &b[n..];
+            if self.have == 5 {
+                if !(0x14..=0x18).contains(&self.hdr[0]) || self.hdr[1] != 3 {
+                    self.bad = true; // не TLS-запись: вывод делать нельзя
+                    return;
+                }
+                self.left = u16::from_be_bytes([self.hdr[3], self.hdr[4]]) as usize;
+                self.have = 0;
+            }
+        }
+    }
+
+    /// Поток закончился, не дойдя до конца записи.
+    fn mid_record(&self) -> bool {
+        !self.bad && (self.left > 0 || self.have > 0)
+    }
+}
+
 /// Обёртка над соединением с сервером: считает, что прошло после ответа сервера на ClientHello.
 /// Всё, что идёт через неё, относится уже к рукопожатию и данным (ответ `reply` отдан клиенту отдельно).
 struct Watch {
@@ -1211,13 +1317,19 @@ struct Watch {
     sent: usize,
     /// сколько байт сервер прислал клиенту
     recv: usize,
+    /// когда сервер присылал в последний раз
+    last_recv: Instant,
+    /// границы TLS-записей в потоке от сервера (с самого ответа на ClientHello)
+    rec: Records,
     /// сервер прислал что-то уже после того, как клиент завершил рукопожатие
     confirmed: bool,
 }
 
 impl Watch {
-    fn new(inner: TcpStream) -> Self {
-        Watch { inner, sent: 0, recv: 0, confirmed: false }
+    fn new(inner: TcpStream, reply: &[u8]) -> Self {
+        let mut rec = Records::default();
+        rec.feed(reply);
+        Watch { inner, sent: 0, recv: 0, last_recv: Instant::now(), rec, confirmed: false }
     }
 }
 
@@ -1228,6 +1340,8 @@ impl AsyncRead for Watch {
         let r = Pin::new(&mut this.inner).poll_read(cx, buf);
         if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
             this.recv += buf.filled().len() - before;
+            this.last_recv = Instant::now();
+            this.rec.feed(&buf.filled()[before..]);
             if this.sent >= HANDSHAKE_SENT {
                 this.confirmed = true;
             }
@@ -1260,20 +1374,44 @@ impl AsyncWrite for Watch {
 ///   не дошёл ответ сервера целиком;
 /// - клиент отправил запрос, а сервер не прислал ни байта — зависание;
 /// - остальное (в том числе короткие соединения) выводов не даёт.
-async fn relay_watched(sh: &Shared, key: &str, host: &str, port: u16, idx: usize, client: &mut TcpStream, up: TcpStream) {
+#[allow(clippy::too_many_arguments)]
+async fn relay_watched(
+    sh: &Shared,
+    key: &str,
+    host: &str,
+    port: u16,
+    idx: usize,
+    reply: &[u8],
+    client: &mut TcpStream,
+    up: TcpStream,
+) {
+    let ip = up.peer_addr().ok().map(|a| a.ip());
     let t0 = Instant::now();
-    let mut w = Watch::new(up);
+    let mut w = Watch::new(up, reply);
     let _ = copy_bidirectional(client, &mut w).await;
     let name = STRATEGIES[idx].name;
+    let got = reply.len() + w.recv;
+    let idle = w.last_recv.elapsed();
     sh.log(|| {
         format!(
-            "[end] {host}:{port} {name}: клиент отправил {} Б, сервер прислал {} Б после ответа, {} мс, подтверждено: {}",
+            "[end] {host}:{port} {name}: клиент отправил {} Б, сервер прислал {} Б ({} с ответом), {} мс, тишина {} мс, запись TLS {}, подтверждено: {}",
             w.sent,
             w.recv,
+            got,
             t0.elapsed().as_millis(),
+            idle.as_millis(),
+            if w.rec.bad { "?" } else if w.rec.mid_record() { "оборвана" } else { "целая" },
             if w.confirmed { "да" } else { "нет" }
         )
     });
+    // заморозка после ~16-20 КБ: данные пошли, потом сервер замолчал посреди записи, и так до конца соединения
+    if let Some(ip) = ip {
+        if got > FREEZE_MAX {
+            sh.clear_freeze(ip);
+        } else if w.confirmed && got >= FREEZE_MIN && w.rec.mid_record() && idle >= FREEZE_IDLE {
+            sh.record_freeze(ip, got);
+        }
+    }
     if w.confirmed {
         sh.record_alive(key, idx);
     } else if t0.elapsed() >= STALL_AFTER && (w.sent < HANDSHAKE_SENT || w.sent >= REQUEST_SENT) {
@@ -1542,7 +1680,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
                 sh.forgive(pa.ip());
             }
             client.write_all(&w.reply).await?;
-            relay_watched(&sh, &key, &host, port, w.idx, &mut client, w.up).await;
+            relay_watched(&sh, &key, &host, port, w.idx, &w.reply, &mut client, w.up).await;
         }
         None => {
             sh.log(|| format!("[giveup] {host}:{port}: ни одна из {total} стратегий не сработала"));
@@ -2149,6 +2287,119 @@ mod tests {
         quiet.log(|| "not logged".to_string());
         set_log_sink(None);
         assert_eq!(*got.lock().unwrap(), vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn tls_record_tracker_sees_cut_records() {
+        let mut r = Records::default();
+        r.feed(&[0x16, 3, 3, 0, 2, 1, 1]);
+        assert!(!r.mid_record(), "запись целая");
+        r.feed(&[0x17, 3, 3, 0x4E, 0x20]);
+        assert!(r.mid_record(), "заголовок есть, тела нет");
+        r.feed(&vec![0u8; 19_999]);
+        assert!(r.mid_record());
+        r.feed(&[0]);
+        assert!(!r.mid_record());
+        r.feed(&[0x17, 3]);
+        assert!(r.mid_record(), "заголовок оборван");
+        let mut bad = Records::default();
+        bad.feed(&[0x47, 0x45, 0x54, 0x20, 0x2f]);
+        assert!(!bad.mid_record(), "не TLS: вывода нет");
+    }
+
+    #[test]
+    fn two_freezes_mark_the_ip_dead_and_big_transfer_clears_it() {
+        let mut cfg = Config::default();
+        cfg.fallback = Some("127.0.0.1:1".to_string());
+        let sh = Shared::new(cfg).unwrap();
+        let ip: IpAddr = "203.0.113.50".parse().unwrap();
+        sh.record_freeze(ip, 16_000);
+        assert!(!sh.is_dead(ip), "одного раза мало");
+        sh.record_freeze(ip, 17_000);
+        assert_eq!(sh.dead_kind(ip), Some(Dead::Freeze));
+        sh.forgive(ip);
+        assert_eq!(sh.dead_kind(ip), Some(Dead::Freeze), "удачное рукопожатие метку не снимает");
+        sh.clear_freeze(ip);
+        assert!(!sh.is_dead(ip), "большой обмен без заморозки метку снимает");
+        // без запасного пути метку не ставим
+        let sh2 = Shared::new(Config::default()).unwrap();
+        sh2.record_freeze(ip, 16_000);
+        sh2.record_freeze(ip, 16_000);
+        assert!(!sh2.is_dead(ip));
+    }
+
+    /// Сервер: ответ на ClientHello, после «рукопожатия» клиента присылает заголовок записи на `claim` Б и `sent` Б тела, дальше молчит.
+    async fn hello_then_partial_record(claim: u16, sent: usize) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s.write_all(&[0x16, 3, 3, 0, 1, 2]).await;
+                    }
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let mut v = vec![0x17, 3, 3, (claim >> 8) as u8, claim as u8];
+                        v.extend(std::iter::repeat(7u8).take(sent));
+                        let _ = s.write_all(&v).await;
+                    }
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        addr
+    }
+
+    /// Один «клиент»: ClientHello, 64 байта своей части рукопожатия, читает `sent` Б, ждёт и закрывает.
+    async fn freeze_round(proxy: SocketAddr, target: SocketAddr, sent: usize, wait: Duration) {
+        let (mut c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+        c.write_all(&[0u8; 64]).await.unwrap();
+        let mut got = vec![0u8; 5 + sent];
+        timeout(Duration::from_secs(2), c.read_exact(&mut got)).await.expect("данные не пришли").unwrap();
+        tokio::time::sleep(wait).await;
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn frozen_connections_mark_the_ip_and_go_to_fallback() {
+        let target = hello_then_partial_record(20_000, 5_000).await;
+        let (socks, seen) = mock_socks(true).await;
+        let (proxy, sh) = stall_proxy(target, &["--fallback", &socks.to_string()]).await;
+        for _ in 0..2 {
+            freeze_round(proxy, target, 5_000, FREEZE_IDLE + Duration::from_millis(200)).await;
+        }
+        assert_eq!(sh.dead_kind(target.ip()), Some(Dead::Freeze));
+        let (_c, t, r) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+        assert_eq!(r[0], 0x16);
+        assert!(t < Duration::from_millis(300), "должен идти сразу в запасной путь: {t:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn quiet_connection_with_complete_records_is_not_a_freeze() {
+        // ответ целиком, дальше тишина: обычное простаивающее соединение
+        let target = hello_then_partial_record(5_000, 5_000).await;
+        let (socks, _seen) = mock_socks(true).await;
+        let (proxy, sh) = stall_proxy(target, &["--fallback", &socks.to_string()]).await;
+        for _ in 0..3 {
+            freeze_round(proxy, target, 5_000, FREEZE_IDLE + Duration::from_millis(200)).await;
+        }
+        assert!(!sh.is_dead(target.ip()));
+    }
+
+    #[tokio::test]
+    async fn cut_record_without_a_long_silence_is_not_a_freeze() {
+        // клиент закрыл сам, пока сервер ещё мог досылать
+        let target = hello_then_partial_record(20_000, 5_000).await;
+        let (socks, _seen) = mock_socks(true).await;
+        let (proxy, sh) = stall_proxy(target, &["--fallback", &socks.to_string()]).await;
+        for _ in 0..3 {
+            freeze_round(proxy, target, 5_000, Duration::from_millis(50)).await;
+        }
+        assert!(!sh.is_dead(target.ip()));
     }
 
     #[test]
