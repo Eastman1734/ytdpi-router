@@ -385,6 +385,8 @@ pub struct Config {
     /// свои DNS-серверы (ip или ip:порт); пусто — системный DNS
     pub dns: Vec<String>,
     pub ipv4_only: bool,
+    /// Разрешать имена через туннель запасного пути (нужен `--fallback`): провайдер не подменит ответ DNS
+    pub dns_tunnel: bool,
     pub keepalive: bool,
     /// режим роутера: если в CONNECT пришёл IP (Xray без подмены адреса на имя), домен берём
     /// из SNI в ClientHello и обходим DPI, только если он из списка
@@ -429,6 +431,7 @@ impl Default for Config {
             state_file: None,
             mobile: false,
             dns: vec![],
+            dns_tunnel: false,
             ipv4_only: false,
             keepalive: false,
             sni_match: false,
@@ -534,6 +537,7 @@ pub fn apply_flag(
         }
         "--mobile" => cfg.mobile = true,
         "--ipv4-only" => cfg.ipv4_only = true,
+        "--dns-tunnel" => cfg.dns_tunnel = true,
         "--keepalive" => cfg.keepalive = true,
         "--sni" => cfg.sni_match = true,
         "--mark" => cfg.mark = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?,
@@ -713,7 +717,16 @@ impl Shared {
                 servers = net::parse_resolv_conf(&t);
             }
         }
-        let resolver = Resolver::new(servers, cfg.ipv4_only);
+        let mut resolver = Resolver::new(servers.clone(), cfg.ipv4_only);
+        if cfg.dns_tunnel {
+            let proxy = cfg.fallback.clone().ok_or_else(|| bad("--dns-tunnel требует --fallback".to_string()))?;
+            // локальные резолверы (роутер, провайдер) снаружи туннеля недоступны: через него ходим только к публичным
+            let mut public: Vec<SocketAddr> = servers.iter().copied().filter(|s| !net::is_bogon(s.ip())).collect();
+            if public.is_empty() {
+                public = vec![SocketAddr::from(([1, 1, 1, 1], 53)), SocketAddr::from(([8, 8, 8, 8], 53))];
+            }
+            resolver = resolver.with_tunnel(net::Tunnel { proxy, auth: cfg.fallback_auth.clone(), servers: public });
+        }
         let dead = load_dead(&cfg);
         Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(dead), freezes: Mutex::new(HashMap::new()), resolver })
     }
@@ -1540,8 +1553,8 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
     let key = sh.key_for(&host, port);
     sh.log(|| format!("[req] {host}:{port}{}", if key.is_some() { "" } else { " (не из списка)" }));
 
-    let ips = match sh.resolver.lookup(&host, key.is_some()).await {
-        Ok(v) if !v.is_empty() => v,
+    let (ips, dns_src) = match sh.resolver.lookup_src(&host, key.is_some()).await {
+        Ok((v, src)) if !v.is_empty() => (v, src),
         _ => {
             sh.log(|| format!("[dns] {host}: имя не разрешилось"));
             client
@@ -1550,7 +1563,10 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
             return Ok(());
         }
     };
-    sh.log(|| format!("[dns] {host} → {}", ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", ")));
+    sh.log(|| {
+        let via = if dns_src.starts_with("туннель") { " (через туннель)" } else { "" };
+        format!("[dns] {host} → {}{via}", ips.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(", "))
+    });
     let addrs: Vec<SocketAddr> = ips.iter().map(|ip| SocketAddr::new(*ip, port)).collect();
     // все адреса недавно оказались недоступными: не тратим время на connect, сразу запасной путь
     if let Some(proxy) = &sh.cfg.fallback {
@@ -2400,6 +2416,17 @@ mod tests {
             freeze_round(proxy, target, 5_000, Duration::from_millis(50)).await;
         }
         assert!(!sh.is_dead(target.ip()));
+    }
+
+    #[test]
+    fn dns_tunnel_flag_needs_a_fallback() {
+        let mut cfg = Config::default();
+        let mut it = std::iter::empty::<String>();
+        assert!(apply_flag(&mut cfg, "--dns-tunnel", &mut it).unwrap());
+        assert!(cfg.dns_tunnel);
+        assert!(Shared::new(cfg.clone()).is_err(), "без --fallback туннеля нет");
+        cfg.fallback = Some("127.0.0.1:1".to_string());
+        assert!(Shared::new(cfg).is_ok());
     }
 
     #[test]

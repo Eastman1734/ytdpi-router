@@ -9,6 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{lookup_host, TcpStream, UdpSocket},
     task::JoinSet,
     time::{sleep_until, timeout, Instant as TInstant},
@@ -174,6 +175,34 @@ pub async fn dns_udp(server: SocketAddr, host: &str, v6: bool, per_try: Duration
     Err(io::Error::new(io::ErrorKind::TimedOut, "DNS не ответил"))
 }
 
+/// Один запрос A (или AAAA) по TCP через SOCKS5-прокси (запасной путь): путь до DNS-сервера идёт внутри туннеля,
+/// провайдер не видит запрос и не может подменить ответ.
+pub async fn dns_tcp_via(
+    proxy: &str,
+    auth: Option<&(String, String)>,
+    server: SocketAddr,
+    host: &str,
+    v6: bool,
+    total: Duration,
+) -> io::Result<Vec<IpAddr>> {
+    let qtype = if v6 { 28 } else { 1 };
+    let id = rand64() as u16;
+    let q = build_query(id, host, qtype)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "некорректное имя"))?;
+    let work = async {
+        let mut s = crate::socks5_connect(proxy, &server.ip().to_string(), server.port(), auth).await?;
+        let mut m = (q.len() as u16).to_be_bytes().to_vec();
+        m.extend(&q);
+        s.write_all(&m).await?;
+        let mut l = [0u8; 2];
+        s.read_exact(&mut l).await?;
+        let mut b = vec![0u8; u16::from_be_bytes(l) as usize];
+        s.read_exact(&mut b).await?;
+        parse_response(id, qtype, &b).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "чужой ответ DNS"))
+    };
+    timeout(total, work).await.map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "DNS через туннель не ответил"))?
+}
+
 /// Серверы из /etc/resolv.conf (только адреса). Нужны статическому бинарнику на роутере:
 /// системный getaddrinfo в нём недоступен, а свой UDP-клиент работает без libc-резолвера.
 pub fn parse_resolv_conf(txt: &str) -> Vec<SocketAddr> {
@@ -194,15 +223,29 @@ pub async fn system_lookup(host: &str) -> io::Result<Vec<IpAddr>> {
     Ok(lookup_host((host, 0)).await?.map(|s| s.ip()).collect())
 }
 
+/// Куда ходить за DNS через туннель: SOCKS5-прокси запасного пути и публичные серверы.
+pub struct Tunnel {
+    pub proxy: String,
+    pub auth: Option<(String, String)>,
+    pub servers: Vec<SocketAddr>,
+}
+
 pub struct Resolver {
     servers: Vec<SocketAddr>,
     ipv4_only: bool,
-    cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>)>>,
+    tunnel: Option<Tunnel>,
+    cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>, &'static str)>>,
 }
 
 impl Resolver {
     pub fn new(servers: Vec<SocketAddr>, ipv4_only: bool) -> Self {
-        Resolver { servers, ipv4_only, cache: Mutex::new(HashMap::new()) }
+        Resolver { servers, ipv4_only, tunnel: None, cache: Mutex::new(HashMap::new()) }
+    }
+
+    /// Имена сначала разрешаются через туннель; прямой путь остаётся на случай, когда туннель не отвечает.
+    pub fn with_tunnel(mut self, t: Tunnel) -> Self {
+        self.tunnel = Some(t);
+        self
     }
 
     /// Убирает повторы, при необходимости IPv6 и подставные адреса; IPv4 ставит вперёд.
@@ -224,13 +267,44 @@ impl Resolver {
     }
 
     pub async fn lookup(&self, host: &str, filter_bogon: bool) -> io::Result<Vec<IpAddr>> {
+        Ok(self.lookup_src(host, filter_bogon).await?.0)
+    }
+
+    /// То же, что `lookup`, и откуда взят ответ: «кэш», «туннель» или «прямой».
+    pub async fn lookup_src(&self, host: &str, filter_bogon: bool) -> io::Result<(Vec<IpAddr>, &'static str)> {
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return Ok(vec![ip]);
+            return Ok((vec![ip], "прямой"));
         }
         let key = host.to_ascii_lowercase();
-        if let Some((t, v)) = self.cache.lock().unwrap().get(&key) {
+        if let Some((t, v, src)) = self.cache.lock().unwrap().get(&key) {
             if t.elapsed() < Duration::from_secs(120) {
-                return Ok(v.clone());
+                return Ok((v.clone(), if *src == "туннель" { "туннель (кэш)" } else { "кэш" }));
+            }
+        }
+        if let Some(t) = &self.tunnel {
+            let mut answered = false;
+            for s in &t.servers {
+                let a = dns_tcp_via(&t.proxy, t.auth.as_ref(), *s, &key, false, Duration::from_millis(3000));
+                let aaaa = async {
+                    if self.ipv4_only {
+                        Ok(vec![])
+                    } else {
+                        dns_tcp_via(&t.proxy, t.auth.as_ref(), *s, &key, true, Duration::from_millis(3000)).await
+                    }
+                };
+                let (a, b) = tokio::join!(a, aaaa);
+                answered |= a.is_ok() || b.is_ok();
+                let mut v = a.unwrap_or_default();
+                v.extend(b.unwrap_or_default());
+                let v = self.clean(v, filter_bogon);
+                if !v.is_empty() {
+                    self.cache.lock().unwrap().insert(key, (Instant::now(), v.clone(), "туннель"));
+                    return Ok((v, "туннель"));
+                }
+            }
+            // туннель ответил, что адресов нет: так и есть, прямой путь (его ответ могли подменить) не спрашиваем
+            if answered {
+                return Ok((vec![], "туннель"));
             }
         }
         let mut found = vec![];
@@ -256,9 +330,9 @@ impl Resolver {
             found = self.clean(system_lookup(&key).await?, filter_bogon);
         }
         if !found.is_empty() {
-            self.cache.lock().unwrap().insert(key, (Instant::now(), found.clone()));
+            self.cache.lock().unwrap().insert(key, (Instant::now(), found.clone(), "прямой"));
         }
-        Ok(found)
+        Ok((found, "прямой"))
     }
 }
 
@@ -324,6 +398,88 @@ pub async fn connect_any(
 mod tests {
     use super::*;
     use std::net::Ipv4Addr;
+
+    /// SOCKS5-прокси, который вместо подключения к назначению сам отвечает как DNS-сервер по TCP.
+    /// `nx`: отвечать «имени нет» (NXDOMAIN) вместо адреса 203.0.113.7.
+    async fn dns_over_socks(nx: bool) -> SocketAddr {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 2];
+                    s.read_exact(&mut g).await.unwrap();
+                    let mut methods = vec![0u8; g[1] as usize];
+                    s.read_exact(&mut methods).await.unwrap();
+                    s.write_all(&[5, 0]).await.unwrap();
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await.unwrap();
+                    let skip = match h[3] {
+                        1 => 4 + 2,
+                        3 => {
+                            let mut n = [0u8; 1];
+                            s.read_exact(&mut n).await.unwrap();
+                            n[0] as usize + 2
+                        }
+                        _ => 16 + 2,
+                    };
+                    let mut rest = vec![0u8; skip];
+                    s.read_exact(&mut rest).await.unwrap();
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    let mut l2 = [0u8; 2];
+                    s.read_exact(&mut l2).await.unwrap();
+                    let mut q = vec![0u8; u16::from_be_bytes(l2) as usize];
+                    s.read_exact(&mut q).await.unwrap();
+                    let qtype = u16::from_be_bytes([q[q.len() - 4], q[q.len() - 3]]);
+                    let answer = !nx && qtype == 1;
+                    let mut r = vec![q[0], q[1], 0x81, if nx { 0x83 } else { 0x80 }, 0, 1, 0, if answer { 1 } else { 0 }, 0, 0, 0, 0];
+                    r.extend(&q[12..]);
+                    if answer {
+                        r.extend([0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 203, 0, 113, 7]);
+                    }
+                    let mut m = (r.len() as u16).to_be_bytes().to_vec();
+                    m.extend(r);
+                    s.write_all(&m).await.unwrap();
+                });
+            }
+        });
+        addr
+    }
+
+    fn tunnel_to(proxy: SocketAddr) -> Tunnel {
+        Tunnel { proxy: proxy.to_string(), auth: None, servers: vec!["8.8.8.8:53".parse().unwrap()] }
+    }
+
+    #[tokio::test]
+    async fn names_are_resolved_through_the_tunnel() {
+        let proxy = dns_over_socks(false).await;
+        let r = Resolver::new(vec![], false).with_tunnel(tunnel_to(proxy));
+        let (v, src) = r.lookup_src("blocked.example", false).await.unwrap();
+        assert_eq!(v, vec!["203.0.113.7".parse::<IpAddr>().unwrap()]);
+        assert_eq!(src, "туннель");
+        let (_, src2) = r.lookup_src("blocked.example", false).await.unwrap();
+        assert_eq!(src2, "туннель (кэш)");
+    }
+
+    #[tokio::test]
+    async fn no_such_name_in_the_tunnel_does_not_fall_back_to_the_direct_path() {
+        // «localhost» напрямую разрешился бы в 127.0.0.1: пустой ответ туннеля прямой путь не отменяет
+        let proxy = dns_over_socks(true).await;
+        let r = Resolver::new(vec![], false).with_tunnel(tunnel_to(proxy));
+        let (v, src) = r.lookup_src("localhost", false).await.unwrap();
+        assert!(v.is_empty());
+        assert_eq!(src, "туннель");
+    }
+
+    #[tokio::test]
+    async fn dead_tunnel_falls_back_to_the_direct_path() {
+        let t = Tunnel { proxy: "127.0.0.1:1".into(), auth: None, servers: vec!["8.8.8.8:53".parse().unwrap()] };
+        let r = Resolver::new(vec![], false).with_tunnel(t);
+        let (v, src) = r.lookup_src("localhost", false).await.unwrap();
+        assert!(!v.is_empty());
+        assert_eq!(src, "прямой");
+    }
 
     #[test]
     fn resolv_conf_parse() {
