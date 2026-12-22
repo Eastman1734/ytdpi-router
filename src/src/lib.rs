@@ -33,11 +33,13 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt},
+    io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     net::{TcpListener, TcpStream},
     task::JoinSet,
     time::{sleep, sleep_until, timeout, Instant as TInstant},
@@ -60,6 +62,42 @@ pub(crate) const E_CLOSED: &str = "соединение закрыто серв�
 pub(crate) const E_WRITE: &str = "ошибка записи";
 
 const CONNECT_STAGGER: Duration = Duration::from_millis(250);
+
+type LogSink = Arc<dyn Fn(&str) + Send + Sync>;
+static LOG_SINK: Mutex<Option<LogSink>> = Mutex::new(None);
+
+/// Куда писать строки лога вместо stderr (нужно там, где stderr никто не видит, например в приложении на Android).
+/// Строки пишутся только при `verbose`. `None` возвращает вывод в stderr.
+pub fn set_log_sink(sink: Option<LogSink>) {
+    *LOG_SINK.lock().unwrap() = sink;
+}
+
+/// Соединение короче этого срока «зависшим» не считается: клиент мог просто закрыть его сам.
+const STALL_AFTER: Duration = if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(3) };
+/// Сколько байт клиент должен отправить после ответа сервера, чтобы считать, что он закончил рукопожатие
+/// (CCS + Finished: от 64 байт у TLS 1.3, около 90 у TLS 1.2; зашифрованный alert с CCS не дотягивает).
+const HANDSHAKE_SENT: usize = 40;
+/// Столько отправлено, если после рукопожатия клиент отправил ещё и запрос (Finished занимает до 80 байт).
+const REQUEST_SENT: usize = 160;
+/// Сколько раз подряд стратегия должна зависнуть, чтобы перестать быть первой.
+const STALL_STRIKES: u32 = 2;
+/// Сколько различных стратегий должно зависнуть, чтобы узел уходил в запасной путь (но не больше, чем есть).
+const STALL_STRATEGIES: usize = 4;
+/// Сколько помним зависания.
+const STALL_TTL: Duration = Duration::from_secs(600);
+
+/// Заморозка соединения после ~16-20 КБ от сервера («tcp 16-20»): сервер отдал столько, потом пакеты перестали
+/// приходить, а ответ остался оборванным посреди TLS-записи. Нарезка внутри соединения её не лечит, помогает
+/// только другой путь. Нижняя и верхняя границы объёма, который сервер успел отдать за соединение:
+const FREEZE_MIN: usize = 4 * 1024;
+/// Если с IP хоть раз пришло больше этого за одно соединение, заморозки на нём нет.
+const FREEZE_MAX: usize = 64 * 1024;
+/// Сколько сервер должен молчать до конца соединения, чтобы считать это заморозкой.
+const FREEZE_IDLE: Duration = if cfg!(test) { Duration::from_millis(400) } else { Duration::from_secs(5) };
+/// Сколько таких соединений на один IP нужно, чтобы пометить его.
+const FREEZE_STRIKES: u32 = 2;
+/// Как долго помним такие соединения.
+const FREEZE_WINDOW: Duration = Duration::from_secs(600);
 
 // ---------- стратегии ----------
 
@@ -356,6 +394,11 @@ pub struct Config {
     pub verbose: bool,
     /// запасной SOCKS5-прокси (ip:порт), через который идёт трафик, если обход не сработал
     pub fallback: Option<String>,
+    /// логин и пароль запасного SOCKS5-прокси (RFC 1929); без них вход идёт без пароля
+    pub fallback_auth: Option<(String, String)>,
+    /// `логин:пароль` для входа в сам прокси: клиент обязан прислать `Proxy-Authorization: Basic …`, иначе 407.
+    /// Нужен там, где к локальному порту могут подключиться чужие приложения (Android)
+    pub proxy_auth: Option<String>,
     /// разрешить стратегии `case*` при автоподборе (по умолчанию нет: они меняют регистр SNI,
     /// и настоящий TLS-клиент после этого не может завершить рукопожатие — bad record mac)
     pub allow_case: bool,
@@ -392,6 +435,8 @@ impl Default for Config {
             mark: 0,
             verbose: false,
             fallback: None,
+            fallback_auth: None,
+            proxy_auth: None,
             allow_case: false,
             dead_ttl: Duration::from_secs(600),
             dead_max: Duration::from_secs(21600),
@@ -493,6 +538,12 @@ pub fn apply_flag(
         "--sni" => cfg.sni_match = true,
         "--mark" => cfg.mark = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?,
         "--fallback" => cfg.fallback = Some(val(flag)?),
+        "--fallback-auth" => cfg.fallback_auth = Some(split_auth(&val(flag)?).map_err(|e| format!("{flag}: {e}"))?),
+        "--proxy-auth" => {
+            let v = val(flag)?;
+            split_auth(&v).map_err(|e| format!("{flag}: {e}"))?;
+            cfg.proxy_auth = Some(v);
+        }
         "--allow-case" => cfg.allow_case = true,
         "--connect-ms" => {
             let n: u64 = val(flag)?.parse().map_err(|e| format!("{flag}: {e}"))?;
@@ -523,6 +574,14 @@ pub fn apply_flag(
 struct KeyState {
     winner: Option<usize>,
     fails: u32,
+    /// стратегии, после которых рукопожатие не доходило до конца или сервер замолкал: (сколько раз, когда в последний)
+    stalls: HashMap<usize, (u32, Instant)>,
+}
+
+impl KeyState {
+    fn is_stalled(&self, idx: usize) -> bool {
+        self.stalls.get(&idx).is_some_and(|(n, at)| *n >= STALL_STRIKES && at.elapsed() < STALL_TTL)
+    }
 }
 
 /// Почему IP помечен глухим: TCP не устанавливается (connect не проходит) или TCP есть, а рукопожатие
@@ -531,6 +590,8 @@ struct KeyState {
 enum Dead {
     Tcp,
     Hello,
+    /// соединение замораживается после ~16-20 КБ от сервера
+    Freeze,
 }
 
 /// Запись о «глухом» IP: до какого момента помним и сколько неудач подряд (от этого растёт срок).
@@ -545,6 +606,7 @@ fn dead_kind_str(k: Dead) -> &'static str {
     match k {
         Dead::Tcp => "tcp",
         Dead::Hello => "hello",
+        Dead::Freeze => "freeze",
     }
 }
 
@@ -571,6 +633,7 @@ fn load_dead(cfg: &Config) -> HashMap<IpAddr, DeadEntry> {
         let kind = match kind {
             "tcp" => Dead::Tcp,
             "hello" => Dead::Hello,
+            "freeze" => Dead::Freeze,
             _ => continue,
         };
         let (Ok(streak), Ok(until_u)) = (streak.parse::<u32>(), until_u.parse::<u64>()) else { continue };
@@ -598,6 +661,8 @@ struct Shared {
     state: Mutex<HashMap<String, KeyState>>,
     /// IP, для которых недавно не сработала ни одна стратегия (до какого момента помним)
     dead: Mutex<HashMap<IpAddr, DeadEntry>>,
+    /// IP, соединения с которых оборвались заморозкой: (сколько раз, когда в последний)
+    freezes: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     resolver: Resolver,
 }
 
@@ -636,7 +701,7 @@ impl Shared {
                             if STRATEGIES[i].case && !cfg.allow_case {
                                 continue; // такой «победитель» ломает TLS, подберём заново
                             }
-                            map.insert(k.trim().to_string(), KeyState { winner: Some(i), fails: 0 });
+                            map.insert(k.trim().to_string(), KeyState { winner: Some(i), ..Default::default() });
                         }
                     }
                 }
@@ -650,7 +715,7 @@ impl Shared {
         }
         let resolver = Resolver::new(servers, cfg.ipv4_only);
         let dead = load_dead(&cfg);
-        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(dead), resolver })
+        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(dead), freezes: Mutex::new(HashMap::new()), resolver })
     }
 
     /// Верхняя граница срока метки.
@@ -715,7 +780,54 @@ impl Shared {
         if self.cfg.dead_ttl.is_zero() {
             return;
         }
-        let had = self.dead.lock().unwrap().remove(&ip).is_some();
+        let had = {
+            let mut d = self.dead.lock().unwrap();
+            match d.get(&ip) {
+                // обход «проходит», а данные замораживаются: рукопожатие этого не отменяет
+                Some(e) if e.kind == Dead::Freeze => false,
+                Some(_) => d.remove(&ip).is_some(),
+                None => false,
+            }
+        };
+        if had {
+            self.save_dead();
+        }
+    }
+
+    /// Соединение с этого IP оборвалось заморозкой. Два таких подряд (и ни одного, отдавшего больше `FREEZE_MAX`):
+    /// IP помечается глухим, следующие соединения идут в запасной путь. Без запасного пути метку не ставим.
+    fn record_freeze(&self, ip: IpAddr, got: usize) {
+        let hits = {
+            let mut m = self.freezes.lock().unwrap();
+            if m.len() >= 1024 {
+                m.retain(|_, (_, at)| at.elapsed() < FREEZE_WINDOW);
+            }
+            let e = m.entry(ip).or_insert((0, Instant::now()));
+            if e.1.elapsed() >= FREEZE_WINDOW {
+                e.0 = 0;
+            }
+            *e = (e.0 + 1, Instant::now());
+            e.0
+        };
+        self.log(|| format!("[freeze] {ip}: сервер отдал {got} Б и замолчал посреди записи TLS ({hits} из {FREEZE_STRIKES})"));
+        if hits >= FREEZE_STRIKES && self.cfg.fallback.is_some() {
+            self.mark_dead(ip, Dead::Freeze);
+        }
+    }
+
+    /// Соединение с этого IP отдало больше `FREEZE_MAX`: заморозки на нём нет, прежние подозрения снимаем.
+    fn clear_freeze(&self, ip: IpAddr) {
+        self.freezes.lock().unwrap().remove(&ip);
+        if self.cfg.dead_ttl.is_zero() {
+            return;
+        }
+        let had = {
+            let mut d = self.dead.lock().unwrap();
+            match d.get(&ip) {
+                Some(e) if e.kind == Dead::Freeze => d.remove(&ip).is_some(),
+                _ => false,
+            }
+        };
         if had {
             self.save_dead();
         }
@@ -771,7 +883,12 @@ impl Shared {
 
     fn log(&self, f: impl FnOnce() -> String) {
         if self.cfg.verbose {
-            eprintln!("{}", f());
+            let m = f();
+            let sink = LOG_SINK.lock().unwrap().clone();
+            match sink {
+                Some(sink) => sink(&m),
+                None => eprintln!("{m}"),
+            }
         }
     }
 
@@ -791,19 +908,74 @@ impl Shared {
             .cloned()
     }
 
-    /// В каком порядке пробовать стратегии: сначала победитель, потом остальные.
+    /// В каком порядке пробовать стратегии: сначала победитель, потом остальные;
+    /// недавно зависавшие (см. `record_stall`) уходят в конец.
     fn order(&self, key: &str) -> Vec<usize> {
         if let Some(i) = self.fixed {
             return vec![i];
         }
-        let w = self.state.lock().unwrap().get(key).and_then(|s| s.winner);
+        let (w, stalled) = {
+            let st = self.state.lock().unwrap();
+            match st.get(key) {
+                Some(e) => (e.winner, (0..STRATEGIES.len()).filter(|i| e.is_stalled(*i)).collect::<Vec<_>>()),
+                None => (None, vec![]),
+            }
+        };
         let usable = |i: usize| self.cfg.allow_case || !STRATEGIES[i].case;
         let mut v = Vec::with_capacity(STRATEGIES.len());
-        if let Some(w) = w.filter(|i| usable(*i)) {
+        if let Some(w) = w.filter(|i| usable(*i) && !stalled.contains(i)) {
             v.push(w);
         }
-        v.extend((0..STRATEGIES.len()).filter(|i| Some(*i) != w && usable(*i)));
+        v.extend((0..STRATEGIES.len()).filter(|i| Some(*i) != w && usable(*i) && !stalled.contains(i)));
+        v.extend(stalled.iter().copied().filter(|i| usable(*i)));
         v
+    }
+
+    /// Рукопожатие по этой стратегии не закончилось или сервер замолчал после него. Два раза подряд —
+    /// стратегия перестаёт быть победителем и в переборе идёт последней: ServerHello пришёл, но дальше толку нет.
+    fn record_stall(&self, key: &str, idx: usize) {
+        if self.fixed.is_some() {
+            return;
+        }
+        let dropped = {
+            let mut st = self.state.lock().unwrap();
+            let e = st.entry(key.to_string()).or_default();
+            let c = e.stalls.entry(idx).or_insert((0, Instant::now()));
+            if c.1.elapsed() >= STALL_TTL {
+                c.0 = 0;
+            }
+            *c = (c.0 + 1, Instant::now());
+            let strikes = c.0;
+            if strikes >= STALL_STRIKES && e.winner == Some(idx) {
+                e.winner = None;
+                e.fails = 0;
+                true
+            } else {
+                false
+            }
+        };
+        if dropped {
+            self.log(|| format!("[unlearn] {key}: {} зависает после ServerHello", STRATEGIES[idx].name));
+            self.save();
+        }
+    }
+
+    /// Соединение дошло до обмена данными в обе стороны: зависания этой стратегии забываем.
+    fn record_alive(&self, key: &str, idx: usize) {
+        if let Some(e) = self.state.lock().unwrap().get_mut(key) {
+            e.stalls.remove(&idx);
+        }
+    }
+
+    /// Зависали ли уже многие стратегии: тогда этому ключу лучше идти в запасной путь, а не перебирать дальше.
+    fn all_stalled(&self, key: &str) -> bool {
+        if self.fixed.is_some() {
+            return false;
+        }
+        let usable = (0..STRATEGIES.len()).filter(|i| self.cfg.allow_case || !STRATEGIES[*i].case).count();
+        let st = self.state.lock().unwrap();
+        let n = st.get(key).map_or(0, |e| (0..STRATEGIES.len()).filter(|i| e.is_stalled(*i)).count());
+        n >= STALL_STRATEGIES.min(usable)
     }
 
     fn record_win(&self, key: &str, idx: usize) {
@@ -813,6 +985,10 @@ impl Shared {
         let changed = {
             let mut st = self.state.lock().unwrap();
             let e = st.entry(key.to_string()).or_default();
+            if e.is_stalled(idx) {
+                // ответила, но после ответа зависала: победителем не назначаем
+                return;
+            }
             let c = e.winner != Some(idx);
             e.winner = Some(idx);
             e.fails = 0;
@@ -872,6 +1048,48 @@ async fn read_head(c: &mut TcpStream) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// `логин:пароль` → (логин, пароль); обе части непустые и не длиннее 255 байт (предел RFC 1929).
+fn split_auth(s: &str) -> Result<(String, String), String> {
+    let (u, p) = s.split_once(':').ok_or("ожидается ЛОГИН:ПАРОЛЬ")?;
+    if u.is_empty() || p.is_empty() || u.len() > 255 || p.len() > 255 {
+        return Err("логин и пароль должны быть непустыми и не длиннее 255 байт".into());
+    }
+    Ok((u.to_string(), p.to_string()))
+}
+
+fn base64(b: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(b.len().div_ceil(3) * 4);
+    for c in b.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Есть ли в заголовках запроса `Proxy-Authorization: Basic …` с нужным `логин:пароль`.
+fn proxy_auth_ok(head: &str, expected: &str) -> bool {
+    let want = base64(expected.as_bytes());
+    head.lines().skip(1).any(|l| {
+        let Some((name, value)) = l.split_once(':') else { return false };
+        if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            return false;
+        }
+        let v = value.trim();
+        match v.split_once(' ') {
+            Some((scheme, token)) => scheme.eq_ignore_ascii_case("basic") && ct_eq(token.trim().as_bytes(), want.as_bytes()),
+            None => false,
+        }
+    })
+}
+
 fn parse_connect(head: &str) -> Option<(String, u16)> {
     let mut it = head.lines().next()?.split_whitespace();
     if it.next()? != "CONNECT" {
@@ -881,19 +1099,41 @@ fn parse_connect(head: &str) -> Option<(String, u16)> {
     Some((h.trim_matches(|c| c == '[' || c == ']').to_string(), p.parse().ok()?))
 }
 
-/// Подключается к `host:port` через SOCKS5-прокси без пароля (например, локальный вход Xray).
+/// Подключается к `host:port` через SOCKS5-прокси (без пароля или по логину и паролю, RFC 1929).
 /// Домен передаётся прокси как есть, и он сам его разрешает; возвращает соединение,
 /// готовое к передаче данных.
-pub(crate) async fn socks5_connect(proxy: &str, host: &str, port: u16) -> io::Result<TcpStream> {
+pub(crate) async fn socks5_connect(proxy: &str, host: &str, port: u16, auth: Option<&(String, String)>) -> io::Result<TcpStream> {
     let bad = |m: String| io::Error::new(io::ErrorKind::Other, m);
     let work = async {
         let mut s = TcpStream::connect(proxy).await?;
         let _ = s.set_nodelay(true);
-        s.write_all(&[5, 1, 0]).await?;
-        let mut r = [0u8; 2];
-        s.read_exact(&mut r).await?;
-        if r != [5, 0] {
-            return Err(bad("SOCKS5: прокси не принял вход без пароля".into()));
+        match auth {
+            None => {
+                s.write_all(&[5, 1, 0]).await?;
+                let mut r = [0u8; 2];
+                s.read_exact(&mut r).await?;
+                if r != [5, 0] {
+                    return Err(bad("SOCKS5: прокси не принял вход без пароля".into()));
+                }
+            }
+            Some((user, pass)) => {
+                s.write_all(&[5, 1, 2]).await?;
+                let mut r = [0u8; 2];
+                s.read_exact(&mut r).await?;
+                if r != [5, 2] {
+                    return Err(bad("SOCKS5: прокси не принял вход по логину и паролю".into()));
+                }
+                let mut sub = vec![1, user.len() as u8];
+                sub.extend(user.as_bytes());
+                sub.push(pass.len() as u8);
+                sub.extend(pass.as_bytes());
+                s.write_all(&sub).await?;
+                let mut a = [0u8; 2];
+                s.read_exact(&mut a).await?;
+                if a != [1, 0] {
+                    return Err(bad("SOCKS5: прокси отклонил логин или пароль".into()));
+                }
+            }
         }
         let mut req = vec![5, 1, 0];
         match host.parse::<IpAddr>() {
@@ -943,11 +1183,12 @@ pub(crate) async fn socks5_connect(proxy: &str, host: &str, port: u16) -> io::Re
 async fn tunnel_pass(
     client: &mut TcpStream,
     proxy: &str,
+    auth: Option<&(String, String)>,
     host: &str,
     port: u16,
     on_ready: impl FnOnce(),
 ) -> io::Result<()> {
-    let mut up = socks5_connect(proxy, host, port).await?;
+    let mut up = socks5_connect(proxy, host, port, auth).await?;
     on_ready();
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     let _ = copy_bidirectional(client, &mut up).await;
@@ -959,12 +1200,13 @@ async fn tunnel_pass(
 async fn via_fallback(
     client: &mut TcpStream,
     proxy: &str,
+    auth: Option<&(String, String)>,
     host: &str,
     port: u16,
     first: &[u8],
     on_ready: impl FnOnce(),
 ) -> io::Result<()> {
-    let mut up = socks5_connect(proxy, host, port).await?;
+    let mut up = socks5_connect(proxy, host, port, auth).await?;
     up.write_all(first).await?;
     on_ready(); // пишем в лог до прокладки, а не после закрытия соединения
     let _ = copy_bidirectional(client, &mut up).await;
@@ -1024,6 +1266,161 @@ async fn attempt(
 struct Win {
     up: TcpStream,
     reply: Vec<u8>,
+    idx: usize,
+}
+
+/// Следит за границами TLS-записей в потоке от сервера: оборвался ли поток посреди записи.
+/// Содержимое не читается, смотрятся только пятибайтные заголовки.
+#[derive(Default)]
+struct Records {
+    hdr: [u8; 5],
+    have: usize,
+    left: usize,
+    bad: bool,
+}
+
+impl Records {
+    fn feed(&mut self, mut b: &[u8]) {
+        while !b.is_empty() && !self.bad {
+            if self.left > 0 {
+                let n = self.left.min(b.len());
+                self.left -= n;
+                b = &b[n..];
+                continue;
+            }
+            let n = (5 - self.have).min(b.len());
+            self.hdr[self.have..self.have + n].copy_from_slice(&b[..n]);
+            self.have += n;
+            b = &b[n..];
+            if self.have == 5 {
+                if !(0x14..=0x18).contains(&self.hdr[0]) || self.hdr[1] != 3 {
+                    self.bad = true; // не TLS-запись: вывод делать нельзя
+                    return;
+                }
+                self.left = u16::from_be_bytes([self.hdr[3], self.hdr[4]]) as usize;
+                self.have = 0;
+            }
+        }
+    }
+
+    /// Поток закончился, не дойдя до конца записи.
+    fn mid_record(&self) -> bool {
+        !self.bad && (self.left > 0 || self.have > 0)
+    }
+}
+
+/// Обёртка над соединением с сервером: считает, что прошло после ответа сервера на ClientHello.
+/// Всё, что идёт через неё, относится уже к рукопожатию и данным (ответ `reply` отдан клиенту отдельно).
+struct Watch {
+    inner: TcpStream,
+    /// сколько байт клиент отправил серверу
+    sent: usize,
+    /// сколько байт сервер прислал клиенту
+    recv: usize,
+    /// когда сервер присылал в последний раз
+    last_recv: Instant,
+    /// границы TLS-записей в потоке от сервера (с самого ответа на ClientHello)
+    rec: Records,
+    /// сервер прислал что-то уже после того, как клиент завершил рукопожатие
+    confirmed: bool,
+}
+
+impl Watch {
+    fn new(inner: TcpStream, reply: &[u8]) -> Self {
+        let mut rec = Records::default();
+        rec.feed(reply);
+        Watch { inner, sent: 0, recv: 0, last_recv: Instant::now(), rec, confirmed: false }
+    }
+}
+
+impl AsyncRead for Watch {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let before = buf.filled().len();
+        let r = Pin::new(&mut this.inner).poll_read(cx, buf);
+        if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            this.recv += buf.filled().len() - before;
+            this.last_recv = Instant::now();
+            this.rec.feed(&buf.filled()[before..]);
+            if this.sent >= HANDSHAKE_SENT {
+                this.confirmed = true;
+            }
+        }
+        r
+    }
+}
+
+impl AsyncWrite for Watch {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        let r = Pin::new(&mut this.inner).poll_write(cx, data);
+        if let Poll::Ready(Ok(n)) = &r {
+            this.sent += *n;
+        }
+        r
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// Пересылка после победы стратегии. ServerHello ещё не значит, что обход работает: у части сетей данные
+/// режутся уже после него. Поэтому по итогам соединения решаем, что было:
+/// - клиент закончил рукопожатие, и сервер что-то прислал после этого — стратегия рабочая;
+/// - клиент так и не отправил свою часть рукопожатия, а соединение прожило дольше `STALL_AFTER` — до клиента
+///   не дошёл ответ сервера целиком;
+/// - клиент отправил запрос, а сервер не прислал ни байта — зависание;
+/// - остальное (в том числе короткие соединения) выводов не даёт.
+#[allow(clippy::too_many_arguments)]
+async fn relay_watched(
+    sh: &Shared,
+    key: &str,
+    host: &str,
+    port: u16,
+    idx: usize,
+    reply: &[u8],
+    client: &mut TcpStream,
+    up: TcpStream,
+) {
+    let ip = up.peer_addr().ok().map(|a| a.ip());
+    let t0 = Instant::now();
+    let mut w = Watch::new(up, reply);
+    let _ = copy_bidirectional(client, &mut w).await;
+    let name = STRATEGIES[idx].name;
+    let got = reply.len() + w.recv;
+    let idle = w.last_recv.elapsed();
+    sh.log(|| {
+        format!(
+            "[end] {host}:{port} {name}: клиент отправил {} Б, сервер прислал {} Б ({} с ответом), {} мс, тишина {} мс, запись TLS {}, подтверждено: {}",
+            w.sent,
+            w.recv,
+            got,
+            t0.elapsed().as_millis(),
+            idle.as_millis(),
+            if w.rec.bad { "?" } else if w.rec.mid_record() { "оборвана" } else { "целая" },
+            if w.confirmed { "да" } else { "нет" }
+        )
+    });
+    // заморозка после ~16-20 КБ: данные пошли, потом сервер замолчал посреди записи, и так до конца соединения
+    if let Some(ip) = ip {
+        if got > FREEZE_MAX {
+            sh.clear_freeze(ip);
+        } else if w.confirmed && got >= FREEZE_MIN && w.rec.mid_record() && idle >= FREEZE_IDLE {
+            sh.record_freeze(ip, got);
+        }
+    }
+    if w.confirmed {
+        sh.record_alive(key, idx);
+    } else if t0.elapsed() >= STALL_AFTER && (w.sent < HANDSHAKE_SENT || w.sent >= REQUEST_SENT) {
+        sh.log(|| {
+            let why = if w.sent < HANDSHAKE_SENT { "клиент не закончил рукопожатие" } else { "сервер не ответил на запрос" };
+            format!("[stall] {host}:{port} {name}: {why} ({} мс, от клиента {} Б)", t0.elapsed().as_millis(), w.sent)
+        });
+        sh.record_stall(key, idx);
+    }
 }
 
 /// Перебирает стратегии. Без `hedge` — строго по очереди; с `hedge` следующая стратегия
@@ -1082,7 +1479,7 @@ async fn race(
                                 }
                             }
                             sh.record_win(key, idx);
-                            return Some(Win { up, reply });
+                            return Some(Win { up, reply, idx });
                         }
                         Err(why) => {
                             sh.log(|| format!("[fail] {host}:{port} {name} → {why} ({ms} мс)"));
@@ -1126,6 +1523,14 @@ async fn read_first(client: &mut TcpStream) -> io::Result<First> {
 
 async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
     let head = read_head(&mut client).await?;
+    if let Some(expected) = &sh.cfg.proxy_auth {
+        if !proxy_auth_ok(&head, expected) {
+            client
+                .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ytdpi\"\r\nConnection: close\r\n\r\n")
+                .await?;
+            return Ok(());
+        }
+    }
     let Some((host, port)) = parse_connect(&head) else {
         client
             .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n")
@@ -1133,6 +1538,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
         return Ok(());
     };
     let key = sh.key_for(&host, port);
+    sh.log(|| format!("[req] {host}:{port}{}", if key.is_some() { "" } else { " (не из списка)" }));
 
     let ips = match sh.resolver.lookup(&host, key.is_some()).await {
         Ok(v) if !v.is_empty() => v,
@@ -1152,7 +1558,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
         // выберем после ClientHello (там известно имя из SNI, и туннель сам разрешит его)
         if addrs.iter().all(|a| sh.dead_kind(a.ip()) == Some(Dead::Tcp)) {
             let ready = || sh.log(|| format!("[fallback] {host}:{port} через {proxy}: TCP до адреса не проходил, не пробуем снова"));
-            match tunnel_pass(&mut client, proxy, &host, port, ready).await {
+            match tunnel_pass(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, ready).await {
                 Ok(()) => return Ok(()),
                 Err(e) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e}; пробую напрямую")),
             }
@@ -1168,7 +1574,7 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
                     sh.mark_dead(a.ip(), Dead::Tcp);
                 }
                 let ready = || sh.log(|| format!("[fallback] {host}:{port} через {proxy}: прямое соединение не установилось"));
-                match tunnel_pass(&mut client, proxy, &host, port, ready).await {
+                match tunnel_pass(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, ready).await {
                     Ok(()) => return Ok(()),
                     Err(e2) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e2}")),
                 }
@@ -1247,7 +1653,18 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
     if let Some(proxy) = &fb {
         if sh.is_dead(addr.ip()) {
             let ready = || sh.log(|| format!("[fallback] {host}:{port} ({}) через {proxy}: узел помечен глухим", addr.ip()));
-            match via_fallback(&mut client, proxy, &host, port, &first, ready).await {
+            match via_fallback(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, &first, ready).await {
+                Ok(()) => return Ok(()),
+                Err(e) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e}; пробую стратегии")),
+            }
+        }
+    }
+
+    // обход «проходит» (ServerHello приходит), но после него данные не идут ни с одной стратегией: идём в запасной путь
+    if let Some(proxy) = &fb {
+        if sh.all_stalled(&key) {
+            let ready = || sh.log(|| format!("[fallback] {host}:{port} через {proxy}: стратегии зависают после ServerHello"));
+            match via_fallback(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, &first, ready).await {
                 Ok(()) => return Ok(()),
                 Err(e) => sh.log(|| format!("[fallback-fail] {host}:{port}: {e}; пробую стратегии")),
             }
@@ -1258,19 +1675,19 @@ async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
     let order = sh.order(&key);
     let total = order.len();
     match race(&sh, &key, &host, port, first.clone(), &order, ordered, Some(upstream)).await {
-        Some(mut w) => {
+        Some(w) => {
             if let Ok(pa) = w.up.peer_addr() {
                 sh.forgive(pa.ip());
             }
             client.write_all(&w.reply).await?;
-            let _ = copy_bidirectional(&mut client, &mut w.up).await;
+            relay_watched(&sh, &key, &host, port, w.idx, &w.reply, &mut client, w.up).await;
         }
         None => {
             sh.log(|| format!("[giveup] {host}:{port}: ни одна из {total} стратегий не сработала"));
             if let Some(proxy) = &fb {
                 sh.mark_dead(addr.ip(), Dead::Hello);
                 let ready = || sh.log(|| format!("[fallback] {host}:{port} ({}) через {proxy}", addr.ip()));
-                if let Err(e) = via_fallback(&mut client, proxy, &host, port, &first, ready).await {
+                if let Err(e) = via_fallback(&mut client, proxy, sh.cfg.fallback_auth.as_ref(), &host, port, &first, ready).await {
                     sh.log(|| format!("[fallback-fail] {host}:{port}: {e}"));
                 }
             }
@@ -1639,12 +2056,12 @@ mod tests {
     async fn socks5_connect_sends_domain_and_ip_requests() {
         let (addr, seen) = mock_socks(true).await;
         let proxy = addr.to_string();
-        let mut s = socks5_connect(&proxy, "rr4---sn-x.googlevideo.com", 443).await.unwrap();
+        let mut s = socks5_connect(&proxy, "rr4---sn-x.googlevideo.com", 443, None).await.unwrap();
         s.write_all(&hello("rr4---sn-x.googlevideo.com")).await.unwrap();
         let mut r = [0u8; 6];
         s.read_exact(&mut r).await.unwrap();
         assert_eq!(r[0], 0x16);
-        let mut s = socks5_connect(&proxy, "192.0.2.9", 8443).await.unwrap();
+        let mut s = socks5_connect(&proxy, "192.0.2.9", 8443, None).await.unwrap();
         s.write_all(&hello("a.example")).await.unwrap();
         s.read_exact(&mut r).await.unwrap();
         let v = seen.lock().unwrap();
@@ -1653,12 +2070,110 @@ mod tests {
         assert_eq!(v[0].2, hello("rr4---sn-x.googlevideo.com"));
     }
 
+    #[test]
+    fn base64_matches_the_rfc_4648_vectors() {
+        for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {
+            assert_eq!(base64(i.as_bytes()), o);
+        }
+    }
+
+    #[test]
+    fn proxy_auth_header_is_checked_strictly() {
+        let ok = format!("CONNECT a.example:443 HTTP/1.1\r\nHost: a.example\r\nproxy-authorization: Basic {}\r\n\r\n", base64(b"u:p"));
+        assert!(proxy_auth_ok(&ok, "u:p"));
+        assert!(!proxy_auth_ok(&ok, "u:q"));
+        assert!(!proxy_auth_ok("CONNECT a.example:443 HTTP/1.1\r\n\r\n", "u:p"));
+        assert!(!proxy_auth_ok("CONNECT a.example:443 HTTP/1.1\r\nProxy-Authorization: Bearer abc\r\n\r\n", "u:p"));
+        // the credentials must not be taken from the request line
+        assert!(!proxy_auth_ok(&format!("CONNECT a.example:443 HTTP/1.1 Proxy-Authorization: Basic {}\r\n\r\n", base64(b"u:p")), "u:p"));
+        assert!(split_auth("a:b").is_ok() && split_auth("nocolon").is_err() && split_auth(":x").is_err() && split_auth("x:").is_err());
+    }
+
+    /// SOCKS5-сервер, требующий логин и пароль (RFC 1929).
+    async fn mock_socks_auth(user: &'static str, pass: &'static str) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut g = [0u8; 3];
+                    if s.read_exact(&mut g).await.is_err() {
+                        return;
+                    }
+                    if g != [5, 1, 2] {
+                        let _ = s.write_all(&[5, 0xff]).await;
+                        return;
+                    }
+                    s.write_all(&[5, 2]).await.unwrap();
+                    let mut v = [0u8; 2];
+                    s.read_exact(&mut v).await.unwrap();
+                    let mut u = vec![0u8; v[1] as usize];
+                    s.read_exact(&mut u).await.unwrap();
+                    let pl = s.read_u8().await.unwrap() as usize;
+                    let mut p = vec![0u8; pl];
+                    s.read_exact(&mut p).await.unwrap();
+                    if v[0] != 1 || u != user.as_bytes() || p != pass.as_bytes() {
+                        let _ = s.write_all(&[1, 1]).await;
+                        return;
+                    }
+                    s.write_all(&[1, 0]).await.unwrap();
+                    let mut h = [0u8; 4];
+                    s.read_exact(&mut h).await.unwrap();
+                    let n = s.read_u8().await.unwrap() as usize;
+                    let mut rest = vec![0u8; n + 2];
+                    s.read_exact(&mut rest).await.unwrap();
+                    s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.unwrap();
+                    let mut sink = [0u8; 64];
+                    while matches!(s.read(&mut sink).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn socks5_connect_with_username_and_password() {
+        let addr = mock_socks_auth("user", "secret").await.to_string();
+        let good = ("user".to_string(), "secret".to_string());
+        let bad = ("user".to_string(), "wrong".to_string());
+        assert!(socks5_connect(&addr, "a.example", 443, Some(&good)).await.is_ok());
+        assert!(socks5_connect(&addr, "a.example", 443, Some(&bad)).await.is_err(), "wrong password");
+        assert!(socks5_connect(&addr, "a.example", 443, None).await.is_err(), "a proxy that wants a password must not be used without one");
+    }
+
+    #[tokio::test]
+    async fn listener_with_proxy_auth_answers_407_without_credentials() {
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let _ = target.accept().await;
+            }
+        });
+        let args = flags(&["--listen", "127.0.0.1:0", "--hosts", "nothing.example", "--proxy-auth", "user:secret"]);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh));
+
+        let ask = |extra: String| async move {
+            let mut c = TcpStream::connect(proxy).await.unwrap();
+            c.write_all(format!("CONNECT {target_addr} HTTP/1.1\r\nHost: {target_addr}\r\n{extra}\r\n").as_bytes()).await.unwrap();
+            timeout(Duration::from_secs(5), read_head(&mut c)).await.expect("no answer").unwrap()
+        };
+        assert!(ask(String::new()).await.starts_with("HTTP/1.1 407"));
+        assert!(ask(format!("Proxy-Authorization: Basic {}\r\n", base64(b"user:wrong"))).await.starts_with("HTTP/1.1 407"));
+        let good = ask(format!("Proxy-Authorization: Basic {}\r\n", base64(b"user:secret"))).await;
+        assert!(good.starts_with("HTTP/1.1 200"), "{good}");
+    }
+
     #[tokio::test]
     async fn socks5_connect_fails_cleanly_when_proxy_is_down() {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         drop(l);
-        assert!(socks5_connect(&addr.to_string(), "a.example", 443).await.is_err());
+        assert!(socks5_connect(&addr.to_string(), "a.example", 443, None).await.is_err());
     }
 
     /// Сервер, который принимает соединения и молчит (как узел, у которого режется рукопожатие);
@@ -1739,6 +2254,311 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2);
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(with_data(&counts), before, "на глухой узел не должно уходить ни одной пробы");
+    }
+
+    #[test]
+    fn stalled_strategy_is_demoted_and_not_reelected() {
+        let sh = Shared::new(Config::default()).unwrap();
+        sh.record_win("k", 3);
+        sh.record_stall("k", 3);
+        assert_eq!(sh.order("k")[0], 3, "одного зависания мало");
+        sh.record_stall("k", 3);
+        let o = sh.order("k");
+        assert_eq!(o[0], 0);
+        assert_eq!(*o.last().unwrap(), 3, "зависавшая стратегия идёт последней");
+        sh.record_win("k", 3);
+        assert_eq!(sh.order("k")[0], 0, "зависавшая стратегия не становится победителем снова");
+        // успешная передача данных снимает отметку
+        sh.record_alive("k", 3);
+        sh.record_win("k", 3);
+        assert_eq!(sh.order("k")[0], 3);
+    }
+
+    #[test]
+    fn log_goes_to_the_sink_when_verbose() {
+        let got: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+        let g2 = got.clone();
+        set_log_sink(Some(Arc::new(move |m: &str| g2.lock().unwrap().push(m.to_string()))));
+        let mut cfg = Config::default();
+        cfg.verbose = true;
+        let sh = Shared::new(cfg).unwrap();
+        sh.log(|| "hello".to_string());
+        let quiet = Shared::new(Config::default()).unwrap();
+        quiet.log(|| "not logged".to_string());
+        set_log_sink(None);
+        assert_eq!(*got.lock().unwrap(), vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn tls_record_tracker_sees_cut_records() {
+        let mut r = Records::default();
+        r.feed(&[0x16, 3, 3, 0, 2, 1, 1]);
+        assert!(!r.mid_record(), "запись целая");
+        r.feed(&[0x17, 3, 3, 0x4E, 0x20]);
+        assert!(r.mid_record(), "заголовок есть, тела нет");
+        r.feed(&vec![0u8; 19_999]);
+        assert!(r.mid_record());
+        r.feed(&[0]);
+        assert!(!r.mid_record());
+        r.feed(&[0x17, 3]);
+        assert!(r.mid_record(), "заголовок оборван");
+        let mut bad = Records::default();
+        bad.feed(&[0x47, 0x45, 0x54, 0x20, 0x2f]);
+        assert!(!bad.mid_record(), "не TLS: вывода нет");
+    }
+
+    #[test]
+    fn two_freezes_mark_the_ip_dead_and_big_transfer_clears_it() {
+        let mut cfg = Config::default();
+        cfg.fallback = Some("127.0.0.1:1".to_string());
+        let sh = Shared::new(cfg).unwrap();
+        let ip: IpAddr = "203.0.113.50".parse().unwrap();
+        sh.record_freeze(ip, 16_000);
+        assert!(!sh.is_dead(ip), "одного раза мало");
+        sh.record_freeze(ip, 17_000);
+        assert_eq!(sh.dead_kind(ip), Some(Dead::Freeze));
+        sh.forgive(ip);
+        assert_eq!(sh.dead_kind(ip), Some(Dead::Freeze), "удачное рукопожатие метку не снимает");
+        sh.clear_freeze(ip);
+        assert!(!sh.is_dead(ip), "большой обмен без заморозки метку снимает");
+        // без запасного пути метку не ставим
+        let sh2 = Shared::new(Config::default()).unwrap();
+        sh2.record_freeze(ip, 16_000);
+        sh2.record_freeze(ip, 16_000);
+        assert!(!sh2.is_dead(ip));
+    }
+
+    /// Сервер: ответ на ClientHello, после «рукопожатия» клиента присылает заголовок записи на `claim` Б и `sent` Б тела, дальше молчит.
+    async fn hello_then_partial_record(claim: u16, sent: usize) -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s.write_all(&[0x16, 3, 3, 0, 1, 2]).await;
+                    }
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let mut v = vec![0x17, 3, 3, (claim >> 8) as u8, claim as u8];
+                        v.extend(std::iter::repeat(7u8).take(sent));
+                        let _ = s.write_all(&v).await;
+                    }
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        addr
+    }
+
+    /// Один «клиент»: ClientHello, 64 байта своей части рукопожатия, читает `sent` Б, ждёт и закрывает.
+    async fn freeze_round(proxy: SocketAddr, target: SocketAddr, sent: usize, wait: Duration) {
+        let (mut c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+        c.write_all(&[0u8; 64]).await.unwrap();
+        let mut got = vec![0u8; 5 + sent];
+        timeout(Duration::from_secs(2), c.read_exact(&mut got)).await.expect("данные не пришли").unwrap();
+        tokio::time::sleep(wait).await;
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn frozen_connections_mark_the_ip_and_go_to_fallback() {
+        let target = hello_then_partial_record(20_000, 5_000).await;
+        let (socks, seen) = mock_socks(true).await;
+        let (proxy, sh) = stall_proxy(target, &["--fallback", &socks.to_string()]).await;
+        for _ in 0..2 {
+            freeze_round(proxy, target, 5_000, FREEZE_IDLE + Duration::from_millis(200)).await;
+        }
+        assert_eq!(sh.dead_kind(target.ip()), Some(Dead::Freeze));
+        let (_c, t, r) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+        assert_eq!(r[0], 0x16);
+        assert!(t < Duration::from_millis(300), "должен идти сразу в запасной путь: {t:?}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn quiet_connection_with_complete_records_is_not_a_freeze() {
+        // ответ целиком, дальше тишина: обычное простаивающее соединение
+        let target = hello_then_partial_record(5_000, 5_000).await;
+        let (socks, _seen) = mock_socks(true).await;
+        let (proxy, sh) = stall_proxy(target, &["--fallback", &socks.to_string()]).await;
+        for _ in 0..3 {
+            freeze_round(proxy, target, 5_000, FREEZE_IDLE + Duration::from_millis(200)).await;
+        }
+        assert!(!sh.is_dead(target.ip()));
+    }
+
+    #[tokio::test]
+    async fn cut_record_without_a_long_silence_is_not_a_freeze() {
+        // клиент закрыл сам, пока сервер ещё мог досылать
+        let target = hello_then_partial_record(20_000, 5_000).await;
+        let (socks, _seen) = mock_socks(true).await;
+        let (proxy, sh) = stall_proxy(target, &["--fallback", &socks.to_string()]).await;
+        for _ in 0..3 {
+            freeze_round(proxy, target, 5_000, Duration::from_millis(50)).await;
+        }
+        assert!(!sh.is_dead(target.ip()));
+    }
+
+    #[test]
+    fn many_stalled_strategies_mean_fallback() {
+        let sh = Shared::new(Config::default()).unwrap();
+        for i in 0..STALL_STRATEGIES - 1 {
+            sh.record_stall("k", i);
+            sh.record_stall("k", i);
+        }
+        assert!(!sh.all_stalled("k"));
+        sh.record_stall("k", STALL_STRATEGIES - 1);
+        assert!(!sh.all_stalled("k"), "одно зависание не считается");
+        sh.record_stall("k", STALL_STRATEGIES - 1);
+        assert!(sh.all_stalled("k"));
+        assert!(!sh.all_stalled("other"));
+    }
+
+    /// Сервер отвечает ServerHello-подобным ответом на первый пакет и дальше молчит.
+    async fn hello_then_silent() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s.write_all(&[0x16, 3, 3, 0, 1, 2]).await;
+                    }
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        addr
+    }
+
+    /// Как hello_then_silent, но после «рукопожатия» клиента отвечает (как сервер, присылающий тикеты или SETTINGS).
+    async fn hello_then_answers() -> SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s.write_all(&[0x16, 3, 3, 0, 1, 2]).await;
+                    }
+                    while matches!(s.read(&mut buf).await, Ok(n) if n > 0) {
+                        let _ = s.write_all(&[0x17, 3, 3, 0, 1, 2]).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn stall_proxy(target: SocketAddr, extra: &[&str]) -> (SocketAddr, Arc<Shared>) {
+        let port = target.port().to_string();
+        let mut v = vec![
+            "--listen", "127.0.0.1:0", "--hosts", "blocked.example", "--ports", port.as_str(),
+            "--sni", "--probe-ms", "500", "--hedge-ms", "0", "--budget-ms", "1000",
+        ];
+        v.extend_from_slice(extra);
+        let args = flags(&v);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        tokio::spawn(serve(listener, sh.clone()));
+        (proxy, sh)
+    }
+
+    #[tokio::test]
+    async fn connection_that_goes_quiet_after_server_hello_demotes_the_strategy() {
+        let target = hello_then_silent().await;
+        let (proxy, sh) = stall_proxy(target, &[]).await;
+        let first = sh.order("blocked.example")[0];
+        for _ in 0..2 {
+            // клиент получил ответ, но «рукопожатия» не продолжил: ждёт, как при потерянном хвосте ответа
+            let (c, _, r) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            assert_eq!(r[0], 0x16);
+            tokio::time::sleep(STALL_AFTER + Duration::from_millis(200)).await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let o = sh.order("blocked.example");
+        assert_ne!(o[0], first, "после двух зависаний первой должна идти другая стратегия");
+        assert_eq!(*o.last().unwrap(), first);
+    }
+
+    #[tokio::test]
+    async fn short_and_idle_connections_do_not_count_as_stalls() {
+        let target = hello_then_silent().await;
+        let (proxy, sh) = stall_proxy(target, &[]).await;
+        let first = sh.order("blocked.example")[0];
+        for _ in 0..3 {
+            // закрыто клиентом сразу: вывода нет
+            let (c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // клиент закончил рукопожатие (64 байта), запроса нет, сервер молчит: тоже вывода нет
+        for _ in 0..3 {
+            let (mut c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            c.write_all(&[0u8; 64]).await.unwrap();
+            tokio::time::sleep(STALL_AFTER + Duration::from_millis(200)).await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(sh.order("blocked.example")[0], first);
+    }
+
+    #[tokio::test]
+    async fn silence_after_a_request_counts_as_stall() {
+        let target = hello_then_silent().await;
+        let (proxy, sh) = stall_proxy(target, &[]).await;
+        let first = sh.order("blocked.example")[0];
+        for _ in 0..2 {
+            let (mut c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            c.write_all(&[0u8; 400]).await.unwrap();
+            tokio::time::sleep(STALL_AFTER + Duration::from_millis(200)).await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_ne!(sh.order("blocked.example")[0], first);
+    }
+
+    #[tokio::test]
+    async fn working_connection_keeps_the_strategy() {
+        let target = hello_then_answers().await;
+        let (proxy, sh) = stall_proxy(target, &[]).await;
+        let first = sh.order("blocked.example")[0];
+        for _ in 0..3 {
+            let (mut c, _, _) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+            c.write_all(&[0u8; 64]).await.unwrap();
+            let mut r = [0u8; 6];
+            timeout(Duration::from_secs(2), c.read_exact(&mut r)).await.expect("нет данных").unwrap();
+            tokio::time::sleep(STALL_AFTER + Duration::from_millis(200)).await;
+            drop(c);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(sh.is_winner("blocked.example", first));
+    }
+
+    #[tokio::test]
+    async fn all_strategies_stalled_goes_to_fallback() {
+        let target = hello_then_silent().await;
+        let (socks, seen) = mock_socks(true).await;
+        let (proxy, sh) = stall_proxy(target, &["--fallback", &socks.to_string()]).await;
+        for i in 0..STALL_STRATEGIES {
+            sh.record_stall("blocked.example", i);
+            sh.record_stall("blocked.example", i);
+        }
+        let (_c, t, r) = connect_via_proxy(proxy, target, "x.blocked.example").await;
+        assert_eq!(r[0], 0x16);
+        assert!(t < Duration::from_millis(300), "должен идти сразу в запасной путь: {t:?}");
+        let v = seen.lock().unwrap();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].0, "x.blocked.example");
     }
 
     fn dead_cfg(ttl: u64, max: u64) -> Config {
