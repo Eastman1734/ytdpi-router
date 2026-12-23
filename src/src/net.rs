@@ -2,10 +2,10 @@
 //! подключение с приоритетом IPv4.
 
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
@@ -230,40 +230,98 @@ pub struct Tunnel {
     pub servers: Vec<SocketAddr>,
 }
 
+/// Столько ответ считается свежим.
+const FRESH: Duration = Duration::from_secs(120);
+/// Столько ещё отдаём старый ответ из туннеля сразу, обновляя его в фоне: запрос через туннель стоит полсекунды и больше,
+/// а клиент всё это время ждёт соединения.
+const STALE: Duration = Duration::from_secs(3600);
+
+type Cache = Mutex<HashMap<String, (Instant, Vec<IpAddr>, &'static str)>>;
+
 pub struct Resolver {
     servers: Vec<SocketAddr>,
     ipv4_only: bool,
-    tunnel: Option<Tunnel>,
-    cache: Mutex<HashMap<String, (Instant, Vec<IpAddr>, &'static str)>>,
+    tunnel: Option<Arc<Tunnel>>,
+    cache: Arc<Cache>,
+    /// имена, которые сейчас обновляются в фоне
+    refreshing: Arc<Mutex<HashSet<String>>>,
+}
+
+/// Убирает повторы, при необходимости IPv6 и подставные адреса; IPv4 ставит вперёд.
+fn clean(v: Vec<IpAddr>, ipv4_only: bool, filter_bogon: bool) -> Vec<IpAddr> {
+    let mut out: Vec<IpAddr> = vec![];
+    for ip in v {
+        if ipv4_only && ip.is_ipv6() {
+            continue;
+        }
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if filter_bogon && out.iter().any(|ip| !is_bogon(*ip)) {
+        out.retain(|ip| !is_bogon(*ip));
+    }
+    out.sort_by_key(|ip| ip.is_ipv6());
+    out
+}
+
+/// Спрашивает серверы туннеля по очереди. `Some(пусто)` — туннель ответил, что адресов нет; `None` — не ответил.
+async fn ask_tunnel(t: &Tunnel, ipv4_only: bool, host: &str, filter_bogon: bool) -> Option<Vec<IpAddr>> {
+    let mut answered = false;
+    for s in &t.servers {
+        let a = dns_tcp_via(&t.proxy, t.auth.as_ref(), *s, host, false, Duration::from_millis(3000));
+        let aaaa = async {
+            if ipv4_only {
+                Ok(vec![])
+            } else {
+                dns_tcp_via(&t.proxy, t.auth.as_ref(), *s, host, true, Duration::from_millis(3000)).await
+            }
+        };
+        let (a, b) = tokio::join!(a, aaaa);
+        answered |= a.is_ok() || b.is_ok();
+        let mut v = a.unwrap_or_default();
+        v.extend(b.unwrap_or_default());
+        let v = clean(v, ipv4_only, filter_bogon);
+        if !v.is_empty() {
+            return Some(v);
+        }
+    }
+    answered.then(Vec::new)
 }
 
 impl Resolver {
     pub fn new(servers: Vec<SocketAddr>, ipv4_only: bool) -> Self {
-        Resolver { servers, ipv4_only, tunnel: None, cache: Mutex::new(HashMap::new()) }
+        Resolver { servers, ipv4_only, tunnel: None, cache: Default::default(), refreshing: Default::default() }
     }
 
     /// Имена сначала разрешаются через туннель; прямой путь остаётся на случай, когда туннель не отвечает.
     pub fn with_tunnel(mut self, t: Tunnel) -> Self {
-        self.tunnel = Some(t);
+        self.tunnel = Some(Arc::new(t));
         self
     }
 
-    /// Убирает повторы, при необходимости IPv6 и подставные адреса; IPv4 ставит вперёд.
     fn clean(&self, v: Vec<IpAddr>, filter_bogon: bool) -> Vec<IpAddr> {
-        let mut out: Vec<IpAddr> = vec![];
-        for ip in v {
-            if self.ipv4_only && ip.is_ipv6() {
-                continue;
-            }
-            if !out.contains(&ip) {
-                out.push(ip);
-            }
+        clean(v, self.ipv4_only, filter_bogon)
+    }
+
+    /// Обновляет ответ в фоне; не больше одного обновления на имя. Туннель не ответил — старый ответ остаётся.
+    fn refresh(&self, t: Arc<Tunnel>, key: String, filter_bogon: bool) {
+        if !self.refreshing.lock().unwrap().insert(key.clone()) {
+            return;
         }
-        if filter_bogon && out.iter().any(|ip| !is_bogon(*ip)) {
-            out.retain(|ip| !is_bogon(*ip));
-        }
-        out.sort_by_key(|ip| ip.is_ipv6());
-        out
+        let (cache, refreshing, ipv4_only) = (self.cache.clone(), self.refreshing.clone(), self.ipv4_only);
+        tokio::spawn(async move {
+            match ask_tunnel(&t, ipv4_only, &key, filter_bogon).await {
+                Some(v) if !v.is_empty() => {
+                    cache.lock().unwrap().insert(key.clone(), (Instant::now(), v, "туннель"));
+                }
+                Some(_) => {
+                    cache.lock().unwrap().remove(&key);
+                }
+                None => {}
+            }
+            refreshing.lock().unwrap().remove(&key);
+        });
     }
 
     pub async fn lookup(&self, host: &str, filter_bogon: bool) -> io::Result<Vec<IpAddr>> {
@@ -276,35 +334,28 @@ impl Resolver {
             return Ok((vec![ip], "прямой"));
         }
         let key = host.to_ascii_lowercase();
-        if let Some((t, v, src)) = self.cache.lock().unwrap().get(&key) {
-            if t.elapsed() < Duration::from_secs(120) {
-                return Ok((v.clone(), if *src == "туннель" { "туннель (кэш)" } else { "кэш" }));
+        let cached = self.cache.lock().unwrap().get(&key).cloned();
+        if let Some((at, v, src)) = cached {
+            let age = at.elapsed();
+            if age < FRESH {
+                return Ok((v, if src == "туннель" { "туннель (кэш)" } else { "кэш" }));
+            }
+            if let Some(t) = &self.tunnel {
+                if src == "туннель" && age < STALE {
+                    self.refresh(t.clone(), key, filter_bogon);
+                    return Ok((v, "туннель (кэш)"));
+                }
             }
         }
         if let Some(t) = &self.tunnel {
-            let mut answered = false;
-            for s in &t.servers {
-                let a = dns_tcp_via(&t.proxy, t.auth.as_ref(), *s, &key, false, Duration::from_millis(3000));
-                let aaaa = async {
-                    if self.ipv4_only {
-                        Ok(vec![])
-                    } else {
-                        dns_tcp_via(&t.proxy, t.auth.as_ref(), *s, &key, true, Duration::from_millis(3000)).await
-                    }
-                };
-                let (a, b) = tokio::join!(a, aaaa);
-                answered |= a.is_ok() || b.is_ok();
-                let mut v = a.unwrap_or_default();
-                v.extend(b.unwrap_or_default());
-                let v = self.clean(v, filter_bogon);
-                if !v.is_empty() {
+            match ask_tunnel(t, self.ipv4_only, &key, filter_bogon).await {
+                Some(v) if !v.is_empty() => {
                     self.cache.lock().unwrap().insert(key, (Instant::now(), v.clone(), "туннель"));
                     return Ok((v, "туннель"));
                 }
-            }
-            // туннель ответил, что адресов нет: так и есть, прямой путь (его ответ могли подменить) не спрашиваем
-            if answered {
-                return Ok((vec![], "туннель"));
+                // туннель ответил, что адресов нет: так и есть, прямой путь (его ответ могли подменить) не спрашиваем
+                Some(_) => return Ok((vec![], "туннель")),
+                None => {}
             }
         }
         let mut found = vec![];
@@ -479,6 +530,23 @@ mod tests {
         let (v, src) = r.lookup_src("localhost", false).await.unwrap();
         assert!(!v.is_empty());
         assert_eq!(src, "прямой");
+    }
+
+    #[tokio::test]
+    async fn old_tunnel_answer_is_served_at_once_and_refreshed_in_background() {
+        let r = Resolver::new(vec![], true).with_tunnel(tunnel_to(dns_over_socks(false).await));
+        let old: IpAddr = "203.0.113.9".parse().unwrap();
+        let at = Instant::now().checked_sub(FRESH + Duration::from_secs(1)).unwrap();
+        r.cache.lock().unwrap().insert("blocked.example".into(), (at, vec![old], "туннель"));
+        let (v, src) = r.lookup_src("blocked.example", false).await.unwrap();
+        assert_eq!((v, src), (vec![old], "туннель (кэш)"));
+        for _ in 0..200 {
+            if r.cache.lock().unwrap()["blocked.example"].1 != vec![old] {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the old answer was not refreshed");
     }
 
     #[test]
