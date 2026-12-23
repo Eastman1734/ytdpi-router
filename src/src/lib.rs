@@ -34,7 +34,10 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::PathBuf,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU32, Ordering as AtomicOrdering},
+        Arc, Mutex,
+    },
     task::{Context, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -667,6 +670,8 @@ struct Shared {
     dead: Mutex<HashMap<IpAddr, DeadEntry>>,
     /// IP, соединения с которых оборвались заморозкой: (сколько раз, когда в последний)
     freezes: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    /// сколько чужих подключений к локальному порту (без пароля, без запроса) видели
+    probes: AtomicU32,
     resolver: Resolver,
 }
 
@@ -728,7 +733,7 @@ impl Shared {
             resolver = resolver.with_tunnel(net::Tunnel { proxy, auth: cfg.fallback_auth.clone(), servers: public });
         }
         let dead = load_dead(&cfg);
-        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(dead), freezes: Mutex::new(HashMap::new()), resolver })
+        Ok(Shared { cfg, fixed, state: Mutex::new(map), dead: Mutex::new(dead), freezes: Mutex::new(HashMap::new()), probes: AtomicU32::new(0), resolver })
     }
 
     /// Верхняя граница срока метки.
@@ -804,6 +809,16 @@ impl Shared {
         };
         if had {
             self.save_dead();
+        }
+    }
+
+    /// Подключение к локальному порту, не похожее на наше: без пароля, с чужим паролем или без запроса вовсе
+    /// (сканирование портов). Пишем первые 20 и каждое сотое, чтобы скан не завалил журнал.
+    fn log_probe(&self, peer: Option<SocketAddr>, what: &str) {
+        let n = self.probes.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        if n <= 20 || n % 100 == 0 {
+            let who = peer.map_or_else(|| "?".to_string(), |p| p.to_string());
+            self.log(|| format!("[auth] чужое подключение к локальному порту #{n} от {who}: {what}"));
         }
     }
 
@@ -1534,10 +1549,25 @@ async fn read_first(client: &mut TcpStream) -> io::Result<First> {
     Ok(First::Hello(first))
 }
 
+/// Первая строка запроса для журнала: не длиннее 80 знаков, непечатные заменены точками.
+fn first_line(head: &str) -> String {
+    head.lines().next().unwrap_or("").chars().take(80).map(|c| if c.is_ascii_graphic() || c == ' ' { c } else { '.' }).collect()
+}
+
 async fn handle(mut client: TcpStream, sh: Arc<Shared>) -> io::Result<()> {
-    let head = read_head(&mut client).await?;
+    let peer = client.peer_addr().ok();
+    let head = match read_head(&mut client).await {
+        Ok(h) => h,
+        Err(e) => {
+            if sh.cfg.proxy_auth.is_some() {
+                sh.log_probe(peer, &format!("запрос не дошёл ({e})"));
+            }
+            return Err(e);
+        }
+    };
     if let Some(expected) = &sh.cfg.proxy_auth {
         if !proxy_auth_ok(&head, expected) {
+            sh.log_probe(peer, &format!("нет верного пароля, запрос: {}", first_line(&head)));
             client
                 .write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"ytdpi\"\r\nConnection: close\r\n\r\n")
                 .await?;
@@ -2171,6 +2201,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = listener.local_addr().unwrap();
         let sh = Arc::new(Shared::new(cfg_from(&args)).unwrap());
+        let sh2 = sh.clone();
         tokio::spawn(serve(listener, sh));
 
         let ask = |extra: String| async move {
@@ -2180,8 +2211,26 @@ mod tests {
         };
         assert!(ask(String::new()).await.starts_with("HTTP/1.1 407"));
         assert!(ask(format!("Proxy-Authorization: Basic {}\r\n", base64(b"user:wrong"))).await.starts_with("HTTP/1.1 407"));
+        assert_eq!(sh2.probes.load(AtomicOrdering::Relaxed), 2, "оба отказа сосчитаны как чужие подключения");
         let good = ask(format!("Proxy-Authorization: Basic {}\r\n", base64(b"user:secret"))).await;
         assert!(good.starts_with("HTTP/1.1 200"), "{good}");
+        assert_eq!(sh2.probes.load(AtomicOrdering::Relaxed), 2, "верный пароль чужим не считается");
+        // подключение без запроса (скан порта) тоже считается
+        drop(TcpStream::connect(proxy).await.unwrap());
+        for _ in 0..50 {
+            if sh2.probes.load(AtomicOrdering::Relaxed) == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(sh2.probes.load(AtomicOrdering::Relaxed), 3);
+    }
+
+    #[test]
+    fn first_line_is_short_and_printable() {
+        assert_eq!(first_line("CONNECT a.example:443 HTTP/1.1\r\nHost: a\r\n\r\n"), "CONNECT a.example:443 HTTP/1.1");
+        assert_eq!(first_line("\x05\x01\x00\r\n"), "...");
+        assert_eq!(first_line(&"A".repeat(200)).len(), 80);
     }
 
     #[tokio::test]
